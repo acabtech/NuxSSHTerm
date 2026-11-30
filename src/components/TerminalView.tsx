@@ -122,7 +122,17 @@ export function TerminalView({ tab, active, term: termSettings }: { tab: Tab; ac
       unExit = stopExit;
 
       try {
+        // The awaits above gave cleanup a window to run: if the tab was
+        // unmounted while listeners were being installed, do not open a
+        // backend session that nothing would close (issue #62).
+        if (disposed) return;
         await ptyOpen(tab.id, tab.spec, term.cols, term.rows, tab.password);
+        // ptyOpen raced with cleanup after this check: close the session we
+        // just opened so it cannot linger as an orphan (issue #62).
+        if (disposed) {
+          void ptyClose(tab.id).catch(() => {});
+          return;
+        }
       } catch (err) {
         if (!disposed) term.write(`\x1b[31mFailed to start session: ${String(err)}\x1b[0m\r\n`);
       }

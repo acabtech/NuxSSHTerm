@@ -10,6 +10,7 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -44,8 +45,12 @@ impl Drop for Sess {
     }
 }
 
+/// Map values are `Arc<Sess>` so command handlers can clone the handle and
+/// release the global map lock before touching per-session locks: a blocking
+/// `write_all`/`flush` on one session must not freeze every other terminal
+/// (issue #61).
 #[derive(Default)]
-pub struct PtyState(pub Mutex<HashMap<String, Sess>>);
+pub struct PtyState(pub Mutex<HashMap<String, Arc<Sess>>>);
 
 #[derive(Clone, serde::Serialize)]
 pub struct DataEvent {
@@ -240,7 +245,7 @@ pub fn pty_open(
         askpass_file = AskPassFile(Some(file));
     }
 
-    let child = pair.slave.spawn_command(cmd).map_err(|e| {
+    let mut child = pair.slave.spawn_command(cmd).map_err(|e| {
         let msg = format!("failed to spawn session: {e}");
         crate::log::error("pty_open", &msg);
         msg
@@ -250,11 +255,20 @@ pub fn pty_open(
     let mut reader = pair.master.try_clone_reader().map_err(|e| {
         let msg = format!("pty reader failed: {e}");
         crate::log::error("pty_open", &msg);
+        // The child is already spawned and would leak (possibly holding the
+        // askpass file open): kill it before returning. The file itself is
+        // removed by the guard's Drop (issue #60).
+        let _ = child.kill();
+        let _ = child.wait();
         msg
     })?;
     let writer = pair.master.take_writer().map_err(|e| {
         let msg = format!("pty writer failed: {e}");
         crate::log::error("pty_open", &msg);
+        // Same leak as above: kill the spawned child on this error path too
+        // (issue #60).
+        let _ = child.kill();
+        let _ = child.wait();
         msg
     })?;
     // All early-return paths above are past: the session now owns removing the
@@ -262,13 +276,13 @@ pub fn pty_open(
     let askpass_file = askpass_file.release();
 
     let token = NEXT_SESSION_TOKEN.fetch_add(1, Ordering::Relaxed);
-    let sess = Sess {
+    let sess = Arc::new(Sess {
         token,
         writer: Mutex::new(writer),
         master: Mutex::new(pair.master),
         child: Mutex::new(child),
         askpass_file,
-    };
+    });
     // Insert before starting the reader: a fast child exit must still find the
     // session so its askpass file is cleaned up (issue #55).
     state.0.lock().unwrap().insert(id.clone(), sess);
@@ -317,8 +331,10 @@ pub fn pty_open(
 
 #[tauri::command]
 pub fn pty_write(state: State<'_, PtyState>, id: String, data: String) -> Result<(), String> {
-    let map = state.0.lock().unwrap();
-    let sess = map.get(&id).ok_or("unknown session")?;
+    // Clone the per-session handle and drop the map lock before writing: a PTY
+    // write can block (hung ssh, stopped child with full buffer) and must not
+    // serialize every other PTY command behind the global mutex (issue #61).
+    let sess = state.0.lock().unwrap().get(&id).cloned().ok_or("unknown session")?;
     let mut w = sess.writer.lock().unwrap();
     w.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
     w.flush().map_err(|e| e.to_string())
@@ -331,8 +347,7 @@ pub fn pty_resize(
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
-    let map = state.0.lock().unwrap();
-    let sess = map.get(&id).ok_or("unknown session")?;
+    let sess = state.0.lock().unwrap().get(&id).cloned().ok_or("unknown session")?;
     sess.master
         .lock()
         .unwrap()
