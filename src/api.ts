@@ -199,8 +199,8 @@ export const homeDir = () => invoke<string>("home_dir");
 export const sftpOpen = (id: string, spec: LaunchSpec, password?: string) =>
   invoke<string>("sftp_open", { id, spec, password });
 export const sftpClose = (id: string) => invoke<void>("sftp_close", { id });
-export const sftpList = (id: string, path: string) =>
-  invoke<SftpEntry[]>("sftp_list", { id, path });
+export const sftpList = (id: string, path: string, timeoutSecs?: number) =>
+  invoke<SftpEntry[]>("sftp_list", { id, path, timeoutSecs });
 export const sftpOp = (id: string, op: SftpOp, timeoutSecs?: number) =>
   invoke<SftpExecOutput>("sftp_op", { id, op, timeoutSecs });
 export const localList = (path: string) =>

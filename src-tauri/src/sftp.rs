@@ -285,6 +285,26 @@ pub fn base_name(path: &str) -> &str {
     }
 }
 
+/// Return the byte offset of the 9th whitespace-delimited field (index 8),
+/// preserving every character inside that field (issue #68).
+fn ls_name_start(line: &str) -> Option<usize> {
+    let mut token_idx = 0usize;
+    let mut in_ws = true;
+    for (i, c) in line.char_indices() {
+        let is_ws = c.is_whitespace();
+        if in_ws && !is_ws {
+            token_idx += 1;
+            if token_idx == 9 {
+                return Some(i);
+            }
+            in_ws = false;
+        } else if !in_ws && is_ws {
+            in_ws = true;
+        }
+    }
+    None
+}
+
 pub fn parse_ls_line(line: &str) -> Option<SftpEntry> {
     let tok: Vec<&str> = line.split_whitespace().collect();
     if tok.len() < 9 {
@@ -292,7 +312,9 @@ pub fn parse_ls_line(line: &str) -> Option<SftpEntry> {
     }
     let size = tok[4].parse::<u64>().ok()?;
     let perms = tok[0];
-    let mut path = tok[8..].join(" ");
+    // Take the filename verbatim from the raw line. `split_whitespace` +
+    // `join(" ")` collapses repeated spaces, corrupting paths (issue #68).
+    let mut path = line[ls_name_start(line)?..].to_string();
     // For symlinks `ls -la` prints `link -> target`. The ` -> target` suffix is
     // display-only: every later op (rm/get/rm_r/F9) must use the link path
     // itself, so strip it once here and derive the display name from that.
@@ -502,18 +524,21 @@ pub fn open(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn sftp: {e}"))?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "sftp stdin unavailable".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "sftp stdout unavailable".to_string())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "sftp stderr unavailable".to_string())?;
+    let stdin = child.stdin.take().ok_or_else(|| {
+        let _ = child.kill();
+        let _ = child.wait();
+        "sftp stdin unavailable".to_string()
+    })?;
+    let stdout = child.stdout.take().ok_or_else(|| {
+        let _ = child.kill();
+        let _ = child.wait();
+        "sftp stdout unavailable".to_string()
+    })?;
+    let stderr = child.stderr.take().ok_or_else(|| {
+        let _ = child.kill();
+        let _ = child.wait();
+        "sftp stderr unavailable".to_string()
+    })?;
 
     // All early-return paths above are past: the session now owns removing the
     // askpass file on drop.
@@ -595,6 +620,7 @@ pub fn sftp_list(
     state: State<'_, SftpState>,
     id: String,
     path: String,
+    timeout_secs: Option<u64>,
 ) -> Result<Vec<SftpEntry>, String> {
     // Clone the Arc and drop the map lock before the blocking `exec()`
     // (issue #57).
@@ -605,10 +631,8 @@ pub fn sftp_list(
         .get(&id)
         .cloned()
         .ok_or("unknown sftp session")?;
-    let r = sess.exec(
-        &format!("ls -la {}", quote(&path)?),
-        Duration::from_secs(20),
-    )?;
+    let timeout = Duration::from_secs(timeout_secs.unwrap_or(20).max(10));
+    let r = sess.exec(&format!("ls -la {}", quote(&path)?), timeout)?;
     if !r.err.is_empty() {
         return Err(r.err.join(" | "));
     }
@@ -737,6 +761,20 @@ mod tests {
         assert_eq!(e.name, "esp32url.txt");
         assert_eq!(e.path, "/tmp/esp32url.txt");
         assert!(e.perms.starts_with('-'));
+    }
+
+    #[test]
+    fn preserves_repeated_spaces_in_file_names() {
+        let e = entry("-rw-r--r--   1 sam  sam     1234 Jan  5 10:30 /tmp/report  final.txt");
+        assert_eq!(e.name, "report  final.txt");
+        assert_eq!(e.path, "/tmp/report  final.txt");
+
+        let l = entry(
+            "lrwxrwxrwx   1 sam  sam       19 Jan  5 10:30 /tmp/my  link -> /tmp/target  dir",
+        );
+        assert!(l.is_link);
+        assert_eq!(l.name, "my  link");
+        assert_eq!(l.path, "/tmp/my  link");
     }
 
     #[test]
