@@ -2,7 +2,7 @@
 //! which means settings import/export is a straight round-trip. A secondary
 //! `settings.json` holds NuxSSHTerm's own non-secret, UI-local settings that must
 //! survive restarts but do not belong in the WinSSHTerm schema (agent record,
-//! per-session ForwardAgent flags).
+//! per-session ForwardAgent/favorite flags, UI-local connection fields).
 
 use crate::model::{KIND_CONNECTION, Node};
 use crate::xml;
@@ -387,6 +387,10 @@ pub struct Settings {
     /// UI-local per-session favorite flags (issue #24), same path-key scheme.
     #[serde(default)]
     pub favorites: HashMap<String, bool>,
+    /// UI-local connection fields (issue #76): Config-Panel edits that are not
+    /// part of the WinSSHTerm XML schema and not covered by the flag maps.
+    #[serde(default)]
+    pub ui_extras: HashMap<String, UiExtras>,
     /// Modernized UI chrome preferences (v0.5.0).
     #[serde(default)]
     pub ui: UiSettings,
@@ -394,6 +398,44 @@ pub struct Settings {
     /// Only hashes are stored; plaintext keys are shown once at creation.
     #[serde(default = "default_api_keys")]
     pub api_keys: std::collections::HashMap<String, ApiKeyRecord>,
+}
+
+/// UI-local, non-secret connection fields (issue #76): user-editable in the
+/// Config Panel and used at launch, but not part of the WinSSHTerm XML schema
+/// (model.rs: "UI-local (not persisted to WinSSHTerm XML)"). Persisted in
+/// `settings.json` under the same path-key scheme as the flag maps.
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
+#[serde(default)]
+pub struct UiExtras {
+    #[serde(default)]
+    pub login_dir: String,
+    #[serde(default)]
+    pub login_cmds: String,
+    #[serde(default)]
+    pub cmdline_args: String,
+    #[serde(default)]
+    pub env_color: String,
+    #[serde(default)]
+    pub custom_id: String,
+    #[serde(default)]
+    pub custom_type: String,
+}
+
+impl UiExtras {
+    fn from_node(n: &Node) -> Self {
+        Self {
+            login_dir: n.login_dir.clone(),
+            login_cmds: n.login_cmds.clone(),
+            cmdline_args: n.cmdline_args.clone(),
+            env_color: n.env_color.clone(),
+            custom_id: n.custom_id.clone(),
+            custom_type: n.custom_type.clone(),
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
 }
 
 pub fn load_settings() -> Settings {
@@ -571,10 +613,35 @@ fn apply_forward_agent(nodes: &mut [Node]) {
     apply_forward_agent_flags(nodes, &flags, &mut Vec::new());
 }
 
+/// Collect UI-local connection fields (issue #76), keyed by connection path.
+/// Only non-default records are stored, matching the sparse flag maps.
+fn collect_ui_extras(nodes: &[Node]) -> HashMap<String, UiExtras> {
+    let mut out: HashMap<String, UiExtras> = HashMap::new();
+    let mut flat: Vec<(Vec<String>, Node)> = Vec::new();
+    let empty: Vec<String> = Vec::new();
+    crate::model::flatten(nodes, &empty, &mut flat);
+    for (path, n) in flat {
+        if n.node_type == KIND_CONNECTION {
+            let extras = UiExtras::from_node(&n);
+            if !extras.is_default() {
+                out.insert(path_key_of(&path), extras);
+            }
+        }
+    }
+    out
+}
+
 /// Apply settings-stored favorite flags onto a freshly loaded tree (issue #24).
 fn apply_favorites(nodes: &mut [Node]) {
     let flags = load_settings().favorites;
-    apply_forward_agent_flags(nodes, &flags, &mut Vec::new());
+    apply_favorites_flags(nodes, &flags, &mut Vec::new());
+}
+
+/// Apply settings-stored UI-local connection fields onto a freshly loaded tree
+/// (issue #76).
+fn apply_ui_extras(nodes: &mut [Node]) {
+    let extras = load_settings().ui_extras;
+    apply_ui_extras_flags(nodes, &extras, &mut Vec::new());
 }
 
 /// Walk the real tree in place (no clones) and assign each connection's flag
@@ -595,6 +662,48 @@ fn apply_forward_agent_flags(
     }
 }
 
+/// Same walk as `apply_forward_agent_flags` but for the favorite flag
+/// (issue #70: reusing the forward-agent walker corrupted `forward_agent`
+/// and never restored `favorite`).
+fn apply_favorites_flags(
+    nodes: &mut [Node],
+    flags: &HashMap<String, bool>,
+    prefix: &mut Vec<String>,
+) {
+    for n in nodes.iter_mut() {
+        prefix.push(n.name.clone());
+        if n.node_type == KIND_CONNECTION {
+            n.favorite = flags.get(&path_key_of(prefix)).copied().unwrap_or(false);
+        }
+        apply_favorites_flags(&mut n.children, flags, prefix);
+        prefix.pop();
+    }
+}
+
+/// Same walk for the UI-local connection fields (issue #76). Only overrides
+/// when a record exists, so untouched connections keep their parsed values.
+fn apply_ui_extras_flags(
+    nodes: &mut [Node],
+    extras: &HashMap<String, UiExtras>,
+    prefix: &mut Vec<String>,
+) {
+    for n in nodes.iter_mut() {
+        prefix.push(n.name.clone());
+        if n.node_type == KIND_CONNECTION
+            && let Some(e) = extras.get(&path_key_of(prefix))
+        {
+            n.login_dir = e.login_dir.clone();
+            n.login_cmds = e.login_cmds.clone();
+            n.cmdline_args = e.cmdline_args.clone();
+            n.env_color = e.env_color.clone();
+            n.custom_id = e.custom_id.clone();
+            n.custom_type = e.custom_type.clone();
+        }
+        apply_ui_extras_flags(&mut n.children, extras, prefix);
+        prefix.pop();
+    }
+}
+
 /// Load the session tree; returns an empty tree on first run.
 pub fn load_tree() -> Vec<Node> {
     let mut nodes = if let Ok(s) = std::fs::read_to_string(connections_path())
@@ -606,6 +715,7 @@ pub fn load_tree() -> Vec<Node> {
     };
     apply_forward_agent(&mut nodes);
     apply_favorites(&mut nodes);
+    apply_ui_extras(&mut nodes);
     nodes
 }
 
@@ -616,11 +726,12 @@ pub fn save_tree(nodes: &[Node]) -> Result<(), String> {
     // empty tree on the next save and lose every session permanently (#37).
     let xml = export_xml(nodes);
     atomic_write(&connections_path(), xml.as_bytes())?;
-    // Persist UI-local ForwardAgent/favorite flags in settings.json
-    // (not the WinSSHTerm XML).
+    // Persist UI-local ForwardAgent/favorite flags and connection fields in
+    // settings.json (not the WinSSHTerm XML).
     let mut s = load_settings();
     s.forward_agent = collect_forward_agent(nodes);
     s.favorites = collect_favorites(nodes);
+    s.ui_extras = collect_ui_extras(nodes);
     let _ = save_settings(&s);
     Ok(())
 }
@@ -722,6 +833,99 @@ mod tests {
         apply_forward_agent_flags(&mut nodes, &HashMap::new(), &mut Vec::new());
 
         assert!(!nodes[0].forward_agent);
+    }
+
+    #[test]
+    fn favorite_flags_apply_to_real_tree() {
+        let mut nodes = vec![
+            Node::container("group", true).with_children(vec![Node::connection(
+                "nested",
+                "nested.example",
+                "u",
+                22,
+            )]),
+            Node::connection("top", "top.example", "u", 22),
+        ];
+        let mut flags = HashMap::new();
+        flags.insert("group/nested".to_string(), true);
+        flags.insert("top".to_string(), true);
+
+        apply_favorites_flags(&mut nodes, &flags, &mut Vec::new());
+
+        assert!(
+            nodes[0].children[0].favorite,
+            "nested favorite must reach the returned tree"
+        );
+        assert!(nodes[1].favorite);
+    }
+
+    #[test]
+    fn favorite_flags_never_touch_forward_agent() {
+        // Issue #70: apply_favorites reused the forward-agent walker, so every
+        // load_tree() wrote favorite booleans into forward_agent and left
+        // favorite unrestored.
+        let mut nodes = vec![Node::connection("top", "top.example", "u", 22)];
+        nodes[0].forward_agent = true;
+        let mut flags = HashMap::new();
+        flags.insert("top".to_string(), true);
+
+        apply_favorites_flags(&mut nodes, &flags, &mut Vec::new());
+
+        assert!(nodes[0].favorite);
+        assert!(
+            nodes[0].forward_agent,
+            "favorites pass must not corrupt forward_agent"
+        );
+    }
+
+    #[test]
+    fn collect_and_apply_ui_extras_round_trip() {
+        let mut nodes = vec![
+            Node::container("group", true).with_children(vec![Node::connection(
+                "nested",
+                "nested.example",
+                "u",
+                22,
+            )]),
+            Node::connection("plain", "plain.example", "u", 22),
+        ];
+        nodes[0].children[0].login_dir = "/var/www".into();
+        nodes[0].children[0].login_cmds = "cd /srv".into();
+        nodes[0].children[0].cmdline_args = "-vvv".into();
+        nodes[0].children[0].env_color = "#00ff00".into();
+        nodes[0].children[0].custom_id = "id-42".into();
+        nodes[0].children[0].custom_type = "prod".into();
+
+        let extras = collect_ui_extras(&nodes);
+
+        assert_eq!(extras.len(), 1, "default-only connections must not be stored");
+        assert!(extras.contains_key("group/nested"));
+
+        // Fresh tree as it comes back from a parse: all six fields empty.
+        let mut loaded = vec![Node::container("group", true).with_children(vec![Node::connection(
+            "nested",
+            "nested.example",
+            "u",
+            22,
+        )])];
+        apply_ui_extras_flags(&mut loaded, &extras, &mut Vec::new());
+        let n = &loaded[0].children[0];
+        assert_eq!(n.login_dir, "/var/www");
+        assert_eq!(n.login_cmds, "cd /srv");
+        assert_eq!(n.cmdline_args, "-vvv");
+        assert_eq!(n.env_color, "#00ff00");
+        assert_eq!(n.custom_id, "id-42");
+        assert_eq!(n.custom_type, "prod");
+    }
+
+    #[test]
+    fn ui_extras_missing_record_keeps_existing_values() {
+        let mut nodes = vec![Node::connection("top", "top.example", "u", 22)];
+        nodes[0].login_dir = "/keep".into();
+
+        apply_ui_extras_flags(&mut nodes, &HashMap::new(), &mut Vec::new());
+
+        assert_eq!(nodes[0].login_dir, "/keep");
     }
 
     #[test]
