@@ -190,13 +190,6 @@ jobs:
           fail_on_unmatched_files: true
           generate_release_notes: true
           body: |
-            ## NuxSSHTerm ${{ steps.tag.outputs.tag }}
-
-            ### Fixed
-            - Saved vault passwords are now forwarded to **terminal** SSH sessions, not just SFTP. Terminal tabs previously dropped the password at three layers (tab state, `ptyOpen`, and `pty_open`), so ssh always prompted interactively.
-            - `pty_open` now uses the same `SSH_ASKPASS` mechanism as the SFTP child: a 0700 helper cats a 0600 per-session password file with `SSH_ASKPASS_REQUIRE=force` and `DISPLAY=:0`; the file is removed when the session is dropped.
-            - Commander **Ctrl+T** ("terminal to host") keeps the password, so it authenticates automatically too.
-
             ### Artifacts
             - `NuxSSHTerm_*_amd64.AppImage` — portable build for Arch / any distro
             - `nuxsshterm_*_amd64.deb` — Debian / Ubuntu package
