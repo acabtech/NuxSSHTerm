@@ -154,20 +154,27 @@ jobs:
           echo "LDAI_RUNTIME_FILE=$runtime" >> "$GITHUB_ENV"
 
       # `tauri build` runs `beforeBuildCommand` (npm run build) itself, then
-      # bundles AppImage + deb into target/release/bundle/.
+      # bundles AppImage + deb into target/release/bundle/. The target dir is
+      # persistent across runs on this runner, so stale bundles from earlier
+      # tags must be removed first — otherwise every release re-uploads every
+      # .deb ever built here.
       - name: Build the bundles
-        run: npm run tauri -- build --verbose
+        run: |
+          rm -rf target/release/bundle/deb target/release/bundle/appimage target/release/bundle/rpm
+          npm run tauri -- build --verbose
 
       # NOTE: `dist/` is Vite's frontend output directory, so stage the bundles
-      # in a separate folder instead of reusing that name.
+      # in a separate folder instead of reusing that name. Only artifacts for
+      # the tag being released are collected (belt and braces with the rm above).
       - name: Collect release assets
         run: |
           set -euo pipefail
+          ver="${{ steps.tag.outputs.version }}"
           stage=release-assets
           rm -rf "$stage"
           mkdir -p "$stage"
-          cp target/release/bundle/appimage/*.AppImage "$stage"/
-          cp target/release/bundle/deb/*.deb "$stage"/
+          cp target/release/bundle/appimage/*_${ver}_amd64.AppImage "$stage"/
+          cp target/release/bundle/deb/*_${ver}_amd64.deb "$stage"/
           ( cd "$stage" && sha256sum * > SHA256SUMS.txt )
           ls -l "$stage"
 
