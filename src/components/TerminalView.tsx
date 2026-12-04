@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
@@ -16,6 +16,16 @@ import type { Tab, TerminalSettings } from "../types";
 
 /** tab.id -> live Terminal, so menu actions can reach the right instance. */
 const terms = new Map<string, Terminal>();
+
+/**
+ * Below these host sizes the terminal keeps its current geometry instead of
+ * re-fitting: panes minimized by a maximized sibling (issue #79) — or squeezed
+ * by a gutter drag — must not change the running program's columns, or its
+ * word-wrap would rearrange everything. Content is simply clipped/scrolls and
+ * grows back to its real size when the pane is restored.
+ */
+const MIN_FIT_WIDTH = 200;
+const MIN_FIT_HEIGHT = 100;
 
 /**
  * Copy the current xterm selection for `tabId` into the clipboard.
@@ -36,6 +46,25 @@ export function TerminalView({ tab, active, term: termSettings }: { tab: Tab; ac
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const [exited, setExited] = useState(false);
+
+  /** Fit unless the host is too small to matter — see MIN_FIT_WIDTH/HEIGHT. */
+  const fitGuarded = useCallback(
+    (force = false) => {
+      const host = hostRef.current;
+      const fit = fitRef.current;
+      const term = termRef.current;
+      if (!host || !fit || !term) return;
+      const tiny = host.clientWidth < MIN_FIT_WIDTH || host.clientHeight < MIN_FIT_HEIGHT;
+      if (tiny && !force && term.cols > 2 && term.rows > 2) return; // keep geometry, no re-wrap
+      try {
+        fit.fit();
+        void ptyResize(tab.id, term.cols, term.rows).catch(() => {});
+      } catch {
+        /* ignore */
+      }
+    },
+    [tab.id],
+  );
 
   // create terminal + pty (once)
   useEffect(() => {
@@ -76,13 +105,9 @@ export function TerminalView({ tab, active, term: termSettings }: { tab: Tab; ac
     term.loadAddon(fit);
     term.open(host);
     terms.set(tab.id, term);
-    try {
-      fit.fit();
-    } catch {
-      /* pane not measured yet */
-    }
     termRef.current = term;
     fitRef.current = fit;
+    fitGuarded();
 
     // wire events BEFORE spawning so no early output is lost
     let unData: (() => void) | undefined;
@@ -142,14 +167,7 @@ export function TerminalView({ tab, active, term: termSettings }: { tab: Tab; ac
       void ptyWrite(tab.id, d).catch(() => {});
     });
 
-    const ro = new ResizeObserver(() => {
-      try {
-        fit.fit();
-        void ptyResize(tab.id, term.cols, term.rows).catch(() => {});
-      } catch {
-        /* ignore */
-      }
-    });
+    const ro = new ResizeObserver(() => fitGuarded());
     ro.observe(host);
 
     return () => {
@@ -177,12 +195,11 @@ export function TerminalView({ tab, active, term: termSettings }: { tab: Tab; ac
     t.options.cursorStyle = termSettings.cursorStyle;
     t.options.scrollback = termSettings.scrollback;
     try {
-      fitRef.current?.fit();
-      void ptyResize(tab.id, t.cols, t.rows).catch(() => {});
+      fitGuarded();
     } catch {
       /* ignore */
     }
-  }, [termSettings.fontSize, termSettings.cursorBlink, termSettings.cursorStyle, termSettings.scrollback, tab.id]);
+  }, [termSettings.fontSize, termSettings.cursorBlink, termSettings.cursorStyle, termSettings.scrollback, tab.id, fitGuarded]);
 
   // terminal bell (visual + optional sound)
   useEffect(() => {
@@ -238,16 +255,14 @@ export function TerminalView({ tab, active, term: termSettings }: { tab: Tab; ac
     if (!active || !termRef.current || !fitRef.current) return;
     const t = window.setTimeout(() => {
       try {
-        fitRef.current?.fit();
-        const term = termRef.current;
-        if (term) void ptyResize(tab.id, term.cols, term.rows).catch(() => {});
-        term?.focus();
+        fitGuarded();
+        termRef.current?.focus();
       } catch {
         /* ignore */
       }
     }, 30);
     return () => window.clearTimeout(t);
-  }, [active, tab.id]);
+  }, [active, tab.id, fitGuarded]);
 
   return (
     <div className="term-pane">

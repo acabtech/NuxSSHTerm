@@ -46,10 +46,15 @@ import { emptyNode, type SessionNode, type Tab } from "./types";
 import {
   applyPasswords,
   clearPasswords,
+  connectionRefKeys,
   findPathByKey,
+  findPathByRef,
   getAt,
   insertAt,
+  moveAt,
+  moveBeside,
   passwordKeyMigrations,
+  pathIsWithin,
   pathKey,
   removeAt,
   updateAt,
@@ -218,7 +223,7 @@ export default function App() {
 
   /* ------------------------------ layout ------------------------------ */
 
-  const { layout, setLayout, split, close: closeLeafId, resize, reconcile, zoomedLeafId, toggleZoom, unzoom } = useLayout();
+  const { layout, setLayout, split, close: closeLeafId, resize, reconcile, zoomedLeafId, setZoom, toggleZoom, unzoom } = useLayout();
   const [activeLeafId, setActiveLeafId] = useState<string>("l1");
 
   // leaf slot DOM elements, reported by WorkArea via onSlot.
@@ -334,10 +339,16 @@ export default function App() {
   const selectTab = useCallback(
     (id: string) => {
       const leafId = findLeafByTab(layout, id);
-      if (leafId) setActiveLeafId(leafId);
+      if (leafId) {
+        setActiveLeafId(leafId);
+        // Selecting a tab whose pane is minimized promotes it to the maximized
+        // pane (issue #79): the previously maximized pane shrinks back to the
+        // minimum share instead of keeping the maximize flag.
+        setZoom((z) => (z && z !== leafId ? leafId : z));
+      }
       setPage("workspace");
     },
-    [layout],
+    [layout, setZoom],
   );
 
   const handleMoveTab = useCallback(
@@ -555,6 +566,94 @@ export default function App() {
     ],
   );
 
+  // Drag and drop in the Connections sidebar (issue #79): re-file a session
+  // or folder under another folder (or the tree root). moveAt keeps node
+  // references, so vault entries are migrated by comparing reference→key
+  // maps before/after — the same name-path rules as renames (issue #32).
+  const handleMoveSession = useCallback(
+    (from: number[], to: number[], into: boolean) => {
+      const node = getAt(tree, from);
+      if (!node) return;
+      // Drop on a folder = move into it (appended last); drop on a session =
+      // insert directly after it; drop on the tree root (empty `to`) = move to
+      // the top level. Dropping an entry into itself or its own subtree is
+      // still rejected.
+      const invalid =
+        into
+          ? pathIsWithin(to, from)
+          : to.length > 0 && (pathIsWithin(to, from) || pathIsWithin(to.slice(0, -1), from));
+      if (invalid) {
+        notify("Cannot move an entry into itself or its own subfolder", "error");
+        return;
+      }
+      const before = vaultStatus.unlocked ? connectionRefKeys(tree) : null;
+      const nextTree = into ? moveAt(tree, from, to) : moveBeside(tree, from, to);
+      if (nextTree === tree) return;
+      if (before) {
+        const after = connectionRefKeys(nextTree);
+        const pairs: Array<[string, string]> = [];
+        for (const [ref, oldKey] of before) {
+          const newKey = after.get(ref);
+          if (newKey && newKey !== oldKey) pairs.push([oldKey, newKey]);
+        }
+        if (pairs.length > 0) {
+          const liveKeys = vaultKeys(nextTree);
+          void Promise.all(
+            pairs.map(async ([oldKey, newKey]) => {
+              const pw = await vaultGetPassword(oldKey).catch(() => undefined);
+              if (pw === undefined || pw === null) return;
+              await vaultPutPassword(newKey, pw);
+              if (!liveKeys.has(oldKey)) await vaultRemovePassword(oldKey).catch(() => {});
+            }),
+          ).catch((e) => notify(`Vault migration failed: ${String(e)}`, "error"));
+        }
+      }
+      setTree(nextTree);
+      const newPath = findPathByRef(nextTree, node);
+      if (newPath) setSelectedPath(newPath);
+      // Name the destination so the move is visibly confirmed even when the
+      // tree doesn't scroll the change into view.
+      const parentPath = (newPath ?? []).slice(0, -1);
+      const dest = parentPath.length === 0 ? "the top level" : `"${getAt(nextTree, parentPath)?.name ?? "?"}"`;
+      notify(`Moved "${node.name}" to ${dest}`);
+    },
+    [tree, setTree, notify, vaultStatus.unlocked, vaultGetPassword, vaultPutPassword, vaultRemovePassword],
+  );
+
+  /**
+   * A pane was clicked: focus it; while a pane is maximized this also moves
+   * the maximize to the clicked pane, so the previously maximized pane
+   * shrinks back to the minimum share (issue #79).
+   */
+  const activateLeaf = useCallback(
+    (leafId: string, tabId: string | null) => {
+      setActiveLeafId(leafId);
+      // Align the tab strip with the focused pane (tmux/i3-style click focus).
+      if (tabId) setActiveTab(tabId);
+      setZoom((z) => (z && z !== leafId ? leafId : z));
+    },
+    [setZoom, setActiveTab],
+  );
+
+  /** A session from the sidebar was dropped onto a pane: open it there (issue #79). */
+  const dropSessionInPane = useCallback(
+    (leafId: string, sessionPath: number[]) => {
+      const node = getAt(tree, sessionPath);
+      if (!node) return;
+      if (node.type === "Container") {
+        notify("Drop a connection, not a folder, onto a pane", "error");
+        return;
+      }
+      const res = openSession(node);
+      if (!res.ok) return;
+      // Batched with the reconcile below: the new tab prefers the (now
+      // active) dropped-on leaf, and that leaf takes the work area focus.
+      setActiveLeafId(leafId);
+      setPage("workspace");
+    },
+    [tree, openSession, notify],
+  );
+
   // Deleting a session (or a folder containing sessions) must also drop its
   // vault entries, otherwise the orphaned credentials are silently inherited
   // by any later session that lands on the same name path (issue #38). Compare
@@ -760,7 +859,7 @@ export default function App() {
             kind: "info",
             title: "About NuxSSHTerm",
             message:
-              "NuxSSHTerm — v0.5.4.\n\n" +
+              "NuxSSHTerm — v0.5.5.\n\n" +
               "A native Linux reimplementation of WinSSHTerm (no Wine).\n" +
               "Sessions via system OpenSSH over a PTY; UI modelled on WinSSHTerm 2.43.x.\n" +
               "Modernized chrome: tileable panes, draggable tabs, persisted appearance settings.",
@@ -821,6 +920,7 @@ export default function App() {
     onSelect: (path) => setSelectedPath(path),
     onToggle: toggleNode,
     onToggleFavorite: toggleFavorite,
+    onMoveSession: handleMoveSession,
     onOpen: (path) => {
       const n = getAt(tree, path);
       if (n) openSessionChecked(n);
@@ -984,6 +1084,7 @@ export default function App() {
               activeLeafId={activeLeafId}
               zoomedLeafId={hasLeaf(layout, zoomedLeafId ?? "") ? zoomedLeafId : null}
               minPaneSize={ui.minPaneSize}
+              minimizedPaneSize={ui.minimizedPaneSize}
               onSplit={(leafId, dir) => {
                 split(leafId, dir);
                 setActiveLeafId(leafId);
@@ -995,6 +1096,8 @@ export default function App() {
               onSlot={onSlot}
               onNewShell={openLocalShell}
               onToggleZoom={toggleZoom}
+              onActivateLeaf={activateLeaf}
+              onDropSession={dropSessionInPane}
             />
           </main>
         </div>

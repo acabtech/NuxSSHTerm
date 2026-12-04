@@ -104,6 +104,11 @@ export function useSettings(notify: (msg: string, kind?: "info" | "success" | "e
           Number.isFinite(minPane) && minPane >= 5 && minPane <= 40
             ? Math.round(minPane)
             : DEFAULT_UI_SETTINGS.minPaneSize;
+        const minZoomed = Number((merged as UiSettings).minimizedPaneSize);
+        merged.minimizedPaneSize =
+          Number.isFinite(minZoomed) && minZoomed >= 2 && minZoomed <= 40
+            ? Math.round(minZoomed)
+            : DEFAULT_UI_SETTINGS.minimizedPaneSize;
         setUi(merged);
       } catch {
         // not running under Tauri (vite dev alone) — keep defaults

@@ -216,6 +216,29 @@ export function findSplit(node: LayoutNode, splitId: string): LayoutNode | null 
   return null;
 }
 
+/**
+ * Render-time size override for the maximized ("zoomed", issue #18) pane.
+ * The tree structure is untouched — only the sizes along the path to
+ * `zoomedLeafId` change: every sibling is clamped to `min`% and the child
+ * holding the zoomed leaf takes the rest. Sibling subtrees keep their own
+ * inner layout, so the other panes stay visible (as strips) instead of
+ * disappearing while a pane is maximized.
+ */
+export function applyZoomSizes(node: LayoutNode, zoomedLeafId: string, min: number): LayoutNode {
+  const contains = (n: LayoutNode): boolean =>
+    n.kind === "leaf" ? n.id === zoomedLeafId : n.children.some(contains);
+  const walk = (n: LayoutNode): LayoutNode => {
+    if (n.kind === "leaf") return n;
+    const idx = n.children.findIndex(contains);
+    if (idx === -1) return n;
+    const sizes = n.children.map((_, i) =>
+      i === idx ? Math.max(100 - min * (n.children.length - 1), min) : min,
+    );
+    return { ...n, sizes, children: n.children.map((c, i) => (i === idx ? walk(c) : c)) };
+  };
+  return walk(node);
+}
+
 export function useLayout() {
   const [layout, setLayout] = useState<LayoutNode>(DEFAULT_LAYOUT);
   /** Leaf id of the maximized ("zoomed") pane, or null for the normal tiled view (issue #18). */
@@ -250,5 +273,5 @@ export function useLayout() {
 
   const unzoom = useCallback(() => setZoomedLeafId(null), []);
 
-  return { layout, setLayout, split, move, close, resize, reconcile, zoomedLeafId, toggleZoom, unzoom };
+  return { layout, setLayout, split, move, close, resize, reconcile, zoomedLeafId, setZoom: setZoomedLeafId, toggleZoom, unzoom };
 }

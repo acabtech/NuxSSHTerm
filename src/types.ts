@@ -222,6 +222,8 @@ export interface UiSettings {
   restoreTabs: boolean;
   /** Minimum percentage share of a sibling in a split (gutter drag floor, issue #18). */
   minPaneSize: number;
+  /** Share (%) a non-maximized pane keeps while another pane is maximized (issue #79). */
+  minimizedPaneSize: number;
 }
 
 export const DEFAULT_UI_SETTINGS: UiSettings = {
@@ -251,6 +253,7 @@ export const DEFAULT_UI_SETTINGS: UiSettings = {
   auth: { authOrder: "credential_first", agentFallback: true },
   restoreTabs: false,
   minPaneSize: 15,
+  minimizedPaneSize: 5,
 };
 
 /** A node in the tileable work-area layout tree. */

@@ -285,6 +285,9 @@ pub struct UiSettings {
     /// Minimum share (%) a split sibling keeps during gutter drags (issue #18).
     #[serde(default = "default_min_pane_size")]
     pub min_pane_size: u32,
+    /// Share (%) a non-maximized pane keeps while another pane is maximized (issue #79).
+    #[serde(default = "default_minimized_pane_size")]
+    pub minimized_pane_size: u32,
 }
 
 fn default_sidebar() -> SidebarSettings {
@@ -293,6 +296,10 @@ fn default_sidebar() -> SidebarSettings {
 
 fn default_min_pane_size() -> u32 {
     15
+}
+
+fn default_minimized_pane_size() -> u32 {
+    5
 }
 
 impl Default for UiSettings {
@@ -317,6 +324,7 @@ impl Default for UiSettings {
             auth: AuthSettings::default(),
             restore_tabs: false,
             min_pane_size: default_min_pane_size(),
+            minimized_pane_size: default_minimized_pane_size(),
         }
     }
 }
