@@ -1,6 +1,6 @@
 # NuxSSHTerm — Architecture
 
-This document describes the current architecture and implementation shape of NuxSSHTerm as reflected in the repository (`package.json`/`Cargo.toml` version `0.5.2`).
+This document describes the current architecture and implementation shape of NuxSSHTerm as reflected in the repository (`package.json`/`Cargo.toml` version `0.5.3`).
 
 ## Overview
 
@@ -117,7 +117,7 @@ Managed backend state includes PTY sessions, vault state, SFTP sessions, and age
 
 - Stored in WinSSHTerm-compatible XML format to support round-tripping/import/export workflows.
 - **Passwords are stripped before save/export** (`model::strip_passwords` / store export paths) to avoid persisting plaintext secrets in XML.
-- UI-local/non-XML fields are handled separately (e.g. per-session forward-agent flags are stored in `settings.json`).
+- UI-local/non-XML fields are handled separately (e.g. per-session forward-agent and favorite flags are stored in `settings.json`).
 
 ### Application settings (`settings.json`)
 
@@ -125,6 +125,8 @@ Managed backend state includes PTY sessions, vault state, SFTP sessions, and age
 
 - Dedicated SSH agent record (socket/PID metadata used by the app-managed agent flow)
 - Per-session forward-agent flags (keyed by session path)
+- Per-session favorite flags (keyed by session path)
+- Per-session UI-local connection fields (`ui_extras`, keyed by session path): login dir, login cmds, cmd-line args, env color, custom id, custom type — Config-Panel edits that are not part of the WinSSHTerm XML schema
 - UI settings (`UiSettings`) such as density, font scale, accent color, sidebar behavior, terminal preferences, transfer preferences, auth preferences, and defaults for new connections
 
 ### Encrypted vault (`vault.bin`)

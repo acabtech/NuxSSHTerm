@@ -552,16 +552,28 @@ pub fn vault_lock(state: State<'_, VaultState>) -> Result<(), String> {
 pub fn vault_reset(state: State<'_, VaultState>) -> Result<(), String> {
     // Never report success while the encrypted vault is still on disk (#42).
     // A missing file is already the desired end state.
+    let mut errors: Vec<String> = Vec::new();
     match std::fs::remove_file(vault_path()) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("failed to delete vault file: {e}")),
+        Err(e) => errors.push(format!("failed to delete vault file: {e}")),
+    }
+    // Clear the in-memory vault unconditionally: a failed settings write must
+    // never leave the process holding a resurrectable copy of the wiped vault
+    // (issue #74 — `?` used to skip clear_inner after the file was deleted).
+    {
+        let mut inner = take_inner(&state);
+        clear_inner(&mut inner);
     }
     clear_auto_config();
-    disable_auto_unlock_settings()?;
-    let mut inner = take_inner(&state);
-    clear_inner(&mut inner);
-    Ok(())
+    if let Err(e) = disable_auto_unlock_settings() {
+        errors.push(e);
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 /// Return all stored session passwords (path key -> password).
@@ -612,9 +624,7 @@ pub fn vault_remove_password(state: State<'_, VaultState>, path: String) -> Resu
 
 /// Return all recorded `.ppk` → `.pem` conversions (original path -> converted path).
 #[tauri::command]
-pub fn vault_get_ppk_map(
-    state: State<'_, VaultState>,
-) -> Result<HashMap<String, String>, String> {
+pub fn vault_get_ppk_map(state: State<'_, VaultState>) -> Result<HashMap<String, String>, String> {
     let inner = state.0.lock().unwrap();
     if !inner.unlocked() {
         return Err("vault is locked".into());
@@ -663,7 +673,8 @@ mod tests {
         let bytes = encrypt_with_key(&blob, &key, &salt).unwrap();
         let (out, _, _) = decrypt(&bytes, master).unwrap();
         assert_eq!(
-            out.sessions_with_passwords.get("Proxmox Hosts/Elitedesk One"),
+            out.sessions_with_passwords
+                .get("Proxmox Hosts/Elitedesk One"),
             Some(&"s3cret".to_string())
         );
     }
@@ -681,6 +692,7 @@ mod tests {
     fn rejects_non_vault_data() {
         assert!(decrypt(b"garbage", b"pw").is_err());
     }
+
 
     #[test]
     fn api_key_wrapped_vault_key_round_trips() {

@@ -49,14 +49,39 @@ button, input, select, textarea { font: inherit; color: inherit; }
   overflow: hidden;
 }
 
-/* hidden staging container for the one-per-tab mounted views; the live DOM
-   is relocated into pane slots via createPortal (TabContent.tsx). */
+/* hidden staging container for the one-per-tab mounted views. Each tab's
+   React subtree portals into a stable `.tab-host` div (created once by
+   TabContent); when a tab has no pane (or the app is on the settings page)
+   that div is parked in `.tab-stage-slot` here, otherwise it is moved
+   imperatively into a leaf `.pane-slot`. Moving the div never remounts the
+   subtree, so live PTY/SFTP sessions survive every layout change. */
 .content-stage {
   position: fixed;
   width: 0;
   height: 0;
   overflow: hidden;
   pointer-events: none;
+}
+
+/* parking spot for a parked tab's stable container */
+.tab-stage-slot {
+  width: 0;
+  height: 0;
+  overflow: hidden;
+}
+
+/* stable per-tab container (TabContent.tsx): fills whatever pane slot it
+   currently sits in; identical sizing rules to the old direct-mount case
+   (.pane-slot > .term-pane). */
+.tab-host {
+  position: absolute;
+  inset: 0;
+}
+.tab-stage-slot > .tab-host {
+  position: static;
+  width: 0;
+  height: 0;
+  overflow: hidden;
 }
 
 .workspace { flex: 1; min-height: 0; display: flex; }

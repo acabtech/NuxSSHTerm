@@ -5,7 +5,7 @@
 //! via `puttygen` at import time (originals are never modified).
 
 use crate::kdbx;
-use crate::model::{Node, KIND_CONNECTION};
+use crate::model::{KIND_CONNECTION, Node};
 use crate::putty;
 use crate::wsst_crypto;
 use crate::xml;
@@ -238,7 +238,10 @@ fn run_import_file(path: String, master_password: Option<&str>) -> Result<Import
         })?;
 
     let pb = PathBuf::from(&path);
-    let ext = pb.extension().map(|o| o.to_string_lossy().to_string()).unwrap_or_default();
+    let ext = pb
+        .extension()
+        .map(|o| o.to_string_lossy().to_string())
+        .unwrap_or_default();
 
     // ---- KeePass .kdbx (binary; needs keepassxc-cli) ----
     if ext.eq_ignore_ascii_case("kdbx") {
@@ -268,69 +271,70 @@ Install keepassxc-cli and try again, or export the database as XML in KeePassXC 
     let text = decode_text(&bytes);
     let t = text.trim();
 
-    let (nodes, passwords, warnings, needs_master_password, encrypted_passwords, format) =
-        if t.contains("<WinSSHTerm_Backup") {
-            // ---- WinSSHTerm compressed backup (<Data><c n=".."> base64(gzip(pb))) ----
-            let envelope = xml::parse_backup_envelope(t)?;
-            let harvest = harvest_passwords(
-                &envelope.nodes,
-                envelope.key_file.as_deref(),
-                envelope.verify_key.as_deref(),
-                master_password,
-            );
-            let mut n = envelope.nodes;
-            crate::model::strip_passwords(&mut n);
-            let mut wn = xml_warnings(&n);
-            wn.extend(harvest.warnings);
-            (
-                n,
-                harvest.passwords,
-                wn,
-                harvest.needs_master_password,
-                harvest.encrypted_count,
-                "WinSSHTerm backup (compressed)".into(),
-            )
-        } else if t.starts_with("<?xml")
-            || t.starts_with("<WinSSHTerm")
-            || t.starts_with("<Node")
-            || t.contains("<WinSSHTerm")
-        {
-            // ---- WinSSHTerm connections.xml / .settings ----
-            let mut n = xml::parse_connections(t)?;
-            if n.is_empty() {
-                return Err("no sessions found in the WinSSHTerm file".into());
-            }
-            // A plain connections.xml keeps its key file as `key` alongside it.
-            let key_file = sibling_key_file(&path);
-            let harvest = harvest_passwords(&n, key_file.as_deref(), None, master_password);
-            crate::model::strip_passwords(&mut n);
-            let mut wn = xml_warnings(&n);
-            wn.extend(harvest.warnings);
-            (
-                n,
-                harvest.passwords,
-                wn,
-                harvest.needs_master_password,
-                harvest.encrypted_count,
-                "WinSSHTerm XML".into(),
-            )
-        } else {
-            // ---- PuTTY .reg / KiTTY .txt ----
-            let (n, w) = putty::import_text(&text);
-            if n.is_empty() {
-                return Err(
+    let (nodes, passwords, warnings, needs_master_password, encrypted_passwords, format) = if t
+        .contains("<WinSSHTerm_Backup")
+    {
+        // ---- WinSSHTerm compressed backup (<Data><c n=".."> base64(gzip(pb))) ----
+        let envelope = xml::parse_backup_envelope(t)?;
+        let harvest = harvest_passwords(
+            &envelope.nodes,
+            envelope.key_file.as_deref(),
+            envelope.verify_key.as_deref(),
+            master_password,
+        );
+        let mut n = envelope.nodes;
+        crate::model::strip_passwords(&mut n);
+        let mut wn = xml_warnings(&n);
+        wn.extend(harvest.warnings);
+        (
+            n,
+            harvest.passwords,
+            wn,
+            harvest.needs_master_password,
+            harvest.encrypted_count,
+            "WinSSHTerm backup (compressed)".into(),
+        )
+    } else if t.starts_with("<?xml")
+        || t.starts_with("<WinSSHTerm")
+        || t.starts_with("<Node")
+        || t.contains("<WinSSHTerm")
+    {
+        // ---- WinSSHTerm connections.xml / .settings ----
+        let mut n = xml::parse_connections(t)?;
+        if n.is_empty() {
+            return Err("no sessions found in the WinSSHTerm file".into());
+        }
+        // A plain connections.xml keeps its key file as `key` alongside it.
+        let key_file = sibling_key_file(&path);
+        let harvest = harvest_passwords(&n, key_file.as_deref(), None, master_password);
+        crate::model::strip_passwords(&mut n);
+        let mut wn = xml_warnings(&n);
+        wn.extend(harvest.warnings);
+        (
+            n,
+            harvest.passwords,
+            wn,
+            harvest.needs_master_password,
+            harvest.encrypted_count,
+            "WinSSHTerm XML".into(),
+        )
+    } else {
+        // ---- PuTTY .reg / KiTTY .txt ----
+        let (n, w) = putty::import_text(&text);
+        if n.is_empty() {
+            return Err(
                     "No PuTTY sessions found — unrecognised file format. Expected a PuTTY \
 .reg export (regedit /e \"HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\") or a KiTTY .txt export."
                         .into(),
                 );
-            }
-            let fmt = if t.to_ascii_uppercase().contains("WINDOWS REGISTRY EDITOR") {
-                "PuTTY .reg".into()
-            } else {
-                "KiTTY .txt".into()
-            };
-            (n, HashMap::new(), w, false, 0, fmt)
+        }
+        let fmt = if t.to_ascii_uppercase().contains("WINDOWS REGISTRY EDITOR") {
+            "PuTTY .reg".into()
+        } else {
+            "KiTTY .txt".into()
         };
+        (n, HashMap::new(), w, false, 0, fmt)
+    };
 
     let count = count_connections(&nodes);
     Ok(ImportPreview {
@@ -359,6 +363,21 @@ pub fn puttygen_available() -> bool {
     program_on_path("puttygen")
 }
 
+/// Create the conversion target with mode 0600 *before* puttygen writes it, so
+/// the key is never briefly readable under the process umask (issue #58).
+#[cfg(unix)]
+fn precreate_secret_file(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map(|_| ())
+        .map_err(|e| format!("failed to create converted key {}: {e}", path.display()))
+}
+
 /// Convert a PuTTY `.ppk` private key to OpenSSH `.pem` (original untouched).
 #[tauri::command]
 pub fn convert_ppk(source: String) -> Result<ConvertedKey, String> {
@@ -371,7 +390,8 @@ fn convert_ppk_impl(source: String) -> Result<ConvertedKey, String> {
 
     if !program_on_path("puttygen") {
         return Err(
-            "puttygen is not installed — install putty-tools (puttygen) to convert .ppk keys.".into(),
+            "puttygen is not installed — install putty-tools (puttygen) to convert .ppk keys."
+                .into(),
         );
     }
     let src = PathBuf::from(&source);
@@ -417,21 +437,36 @@ fn convert_ppk_impl(source: String) -> Result<ConvertedKey, String> {
     cmd.arg("private-openssh");
     cmd.arg("-o");
     cmd.arg(&converted);
-    let out = cmd
-        .output()
-        .map_err(|e| format!("puttygen could not be started: {e}"))?;
+
+    #[cfg(unix)]
+    precreate_secret_file(&out_path)?;
+
+    let out = match cmd.output() {
+        Ok(out) => out,
+        Err(e) => {
+            let _ = std::fs::remove_file(&out_path);
+            return Err(format!("puttygen could not be started: {e}"));
+        }
+    };
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).into_owned();
         let err2 = String::from_utf8_lossy(&out.stdout).into_owned();
+        let _ = std::fs::remove_file(&out_path);
         return Err(format!("puttygen failed: {err}{err2}"));
     }
 
-    // Converted keys are secrets — never leave them world-readable.
+    // Belt-and-braces: keep 0600 even if puttygen replaces the file. If this
+    // fails the secret must not stay on disk with lax permissions (#58).
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("could not restrict permissions on converted key: {e}"))?;
+        if let Err(e) = std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o600))
+        {
+            let _ = std::fs::remove_file(&out_path);
+            return Err(format!(
+                "could not restrict permissions on converted key: {e}"
+            ));
+        }
     }
 
     Ok(ConvertedKey {
@@ -488,8 +523,7 @@ mod tests {
             return;
         };
         let master = std::env::var("WINSSHTERM_MASTER_PASSWORD").ok();
-        let preview =
-            run_import_file(path, master.as_deref()).expect("real backup should import");
+        let preview = run_import_file(path, master.as_deref()).expect("real backup should import");
         assert!(preview.count > 0, "expected at least one session");
         assert!(
             preview.format.contains("backup"),
@@ -534,5 +568,26 @@ mod tests {
         let mut n2 = Node::connection("linux host", "10.0.0.10", "sam", 22);
         n2.private_key = "/home/user/.ssh/id_ed25519".into();
         assert!(xml_warnings(&[n2]).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn converted_key_target_is_precreated_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "nx-converted-key-test-{}-{}.pem",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        precreate_secret_file(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::remove_file(&path).unwrap();
     }
 }

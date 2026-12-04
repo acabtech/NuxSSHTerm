@@ -10,10 +10,17 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::Mutex;
-use tauri::{AppHandle, Emitter, State};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+static NEXT_SESSION_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 pub struct Sess {
+    /// Distinguishes successive sessions reusing the same tab id, so a stale
+    /// reader cannot remove its replacement (issue #55).
+    token: u64,
     writer: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
@@ -23,14 +30,27 @@ pub struct Sess {
 
 impl Drop for Sess {
     fn drop(&mut self) {
+        // Every removal path (explicit close, replacement under the same id,
+        // reader-thread cleanup on child exit) must reap the child and delete
+        // the plaintext askpass file (issues #55, #56).
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            if let Err(e) = child.wait() {
+                crate::log::error("pty_reap", &e.to_string());
+            }
+        }
         if let Some(f) = &self.askpass_file {
             let _ = std::fs::remove_file(f);
         }
     }
 }
 
+/// Map values are `Arc<Sess>` so command handlers can clone the handle and
+/// release the global map lock before touching per-session locks: a blocking
+/// `write_all`/`flush` on one session must not freeze every other terminal
+/// (issue #61).
 #[derive(Default)]
-pub struct PtyState(pub Mutex<HashMap<String, Sess>>);
+pub struct PtyState(pub Mutex<HashMap<String, Arc<Sess>>>);
 
 #[derive(Clone, serde::Serialize)]
 pub struct DataEvent {
@@ -89,6 +109,7 @@ fn askpass_setup(id: &str, password: &str) -> Result<(PathBuf, PathBuf), String>
 /// A stale file from a killed session is removed first so `create_new` cannot
 /// spuriously fail on the next open (issue #39).
 pub(crate) fn write_secret_file(path: &std::path::Path, contents: &str) -> Result<(), String> {
+    use std::io::Write;
     let _ = std::fs::remove_file(path);
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -102,6 +123,27 @@ pub(crate) fn write_secret_file(path: &std::path::Path, contents: &str) -> Resul
         .map_err(|e| format!("failed to create secret file {}: {e}", path.display()))?;
     f.write_all(contents.as_bytes())
         .map_err(|e| format!("failed to write secret file {}: {e}", path.display()))
+}
+
+/// RAII guard for a temporary askpass password file: removes the file on drop
+/// unless `release()` transfers ownership into a long-lived session (which
+/// removes it in its own `Drop`). Covers open error paths that return before
+/// the session is constructed (issues #50, #51).
+pub(crate) struct AskPassFile(pub(crate) Option<PathBuf>);
+
+impl Drop for AskPassFile {
+    fn drop(&mut self) {
+        if let Some(f) = &self.0 {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
+impl AskPassFile {
+    /// Disarm the guard and hand the path to a session.
+    pub(crate) fn release(mut self) -> Option<PathBuf> {
+        self.0.take()
+    }
 }
 
 /// Open a terminal: spawn `ssh` (or a local shell when host is empty) inside a PTY.
@@ -190,7 +232,9 @@ pub fn pty_open(
     // makes saved passwords work for terminal sessions (sftp already does the
     // same in `sftp::open`); without it ssh always prompts on the PTY.
     // Suppressed for `agent_only` (askpass_password stays None above).
-    let mut askpass_file = None;
+    // The guard removes the file if any later step fails before the session
+    // owns it (issue #50).
+    let mut askpass_file = AskPassFile(None);
     if !local_shell && let Some(pw) = askpass_password {
         let (helper, file) = askpass_setup(&id, &pw)?;
         cmd.env("SSH_ASKPASS", &helper);
@@ -198,10 +242,10 @@ pub fn pty_open(
         // Any non-empty DISPLAY satisfies ssh's askpass engagement check.
         cmd.env("DISPLAY", ":0");
         cmd.env("NX_PTY_ASKPASS_FILE", &file);
-        askpass_file = Some(file);
+        askpass_file = AskPassFile(Some(file));
     }
 
-    let child = pair.slave.spawn_command(cmd).map_err(|e| {
+    let mut child = pair.slave.spawn_command(cmd).map_err(|e| {
         let msg = format!("failed to spawn session: {e}");
         crate::log::error("pty_open", &msg);
         msg
@@ -211,17 +255,41 @@ pub fn pty_open(
     let mut reader = pair.master.try_clone_reader().map_err(|e| {
         let msg = format!("pty reader failed: {e}");
         crate::log::error("pty_open", &msg);
+        // The child is already spawned and would leak (possibly holding the
+        // askpass file open): kill it before returning. The file itself is
+        // removed by the guard's Drop (issue #60).
+        let _ = child.kill();
+        let _ = child.wait();
         msg
     })?;
     let writer = pair.master.take_writer().map_err(|e| {
         let msg = format!("pty writer failed: {e}");
         crate::log::error("pty_open", &msg);
+        // Same leak as above: kill the spawned child on this error path too
+        // (issue #60).
+        let _ = child.kill();
+        let _ = child.wait();
         msg
     })?;
+    // All early-return paths above are past: the session now owns removing the
+    // askpass file on drop.
+    let askpass_file = askpass_file.release();
+
+    let token = NEXT_SESSION_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let sess = Arc::new(Sess {
+        token,
+        writer: Mutex::new(writer),
+        master: Mutex::new(pair.master),
+        child: Mutex::new(child),
+        askpass_file,
+    });
+    // Insert before starting the reader: a fast child exit must still find the
+    // session so its askpass file is cleaned up (issue #55).
+    state.0.lock().unwrap().insert(id.clone(), sess);
 
     // Stream PTY output to the frontend.
     let app_for_thread = app.clone();
-    let id_for_thread = id.clone();
+    let id_for_thread = id;
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
         loop {
@@ -246,24 +314,27 @@ pub fn pty_open(
                 status: "closed".into(),
             },
         );
-    });
 
-    state.0.lock().unwrap().insert(
-        id,
-        Sess {
-            writer: Mutex::new(writer),
-            master: Mutex::new(pair.master),
-            child: Mutex::new(child),
-            askpass_file,
-        },
-    );
+        // The ssh process is gone. Drop the Sess now so its askpass file is
+        // deleted and the child reaped, without waiting for tab unmount (#55).
+        if let Some(state) = app_for_thread.try_state::<PtyState>() {
+            let mut map = state.0.lock().unwrap();
+            // Only remove our own generation: a fast reopen under the same id
+            // must not be torn down by this old reader (#55).
+            if map.get(&id_for_thread).is_some_and(|s| s.token == token) {
+                map.remove(&id_for_thread);
+            }
+        }
+    });
     Ok(())
 }
 
 #[tauri::command]
 pub fn pty_write(state: State<'_, PtyState>, id: String, data: String) -> Result<(), String> {
-    let map = state.0.lock().unwrap();
-    let sess = map.get(&id).ok_or("unknown session")?;
+    // Clone the per-session handle and drop the map lock before writing: a PTY
+    // write can block (hung ssh, stopped child with full buffer) and must not
+    // serialize every other PTY command behind the global mutex (issue #61).
+    let sess = state.0.lock().unwrap().get(&id).cloned().ok_or("unknown session")?;
     let mut w = sess.writer.lock().unwrap();
     w.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
     w.flush().map_err(|e| e.to_string())
@@ -276,8 +347,7 @@ pub fn pty_resize(
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
-    let map = state.0.lock().unwrap();
-    let sess = map.get(&id).ok_or("unknown session")?;
+    let sess = state.0.lock().unwrap().get(&id).cloned().ok_or("unknown session")?;
     sess.master
         .lock()
         .unwrap()
@@ -287,12 +357,8 @@ pub fn pty_resize(
 
 #[tauri::command]
 pub fn pty_close(state: State<'_, PtyState>, id: String) -> Result<(), String> {
-    let mut map = state.0.lock().unwrap();
-    if let Some(sess) = map.remove(&id)
-        && let Ok(mut child) = sess.child.lock()
-    {
-        let _ = child.kill();
-    }
+    // `Sess::drop` kills, reaps, and removes the askpass file (issue #56).
+    let _ = state.0.lock().unwrap().remove(&id);
     Ok(())
 }
 
@@ -303,7 +369,7 @@ pub fn pty_alive(state: State<'_, PtyState>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::write_secret_file;
+    use super::{AskPassFile, write_secret_file};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
@@ -340,5 +406,22 @@ mod tests {
         }
 
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn askpass_guard_removes_file_on_drop() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "nx-askpass-guard-test-{}-{}.tmp",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        write_secret_file(&path, "secret").unwrap();
+        {
+            let _guard = AskPassFile(Some(path.clone()));
+            assert!(path.exists());
+        }
+        assert!(!path.exists(), "askpass guard left the file behind");
     }
 }

@@ -20,12 +20,14 @@
 //!   config dir holds the vault password for the lifetime of the session and a
 //!   tiny helper script cats it when ssh asks (Phase 1 vault dependency).
 
+use crate::pty::AskPassFile;
 use crate::ssh::LaunchSpec;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tauri::State;
@@ -80,6 +82,8 @@ pub struct SftpSession {
     /// Unique sentinel printed as a bare line to stdout marking the end of a response.
     marker: String,
     askpass_file: Option<PathBuf>,
+    /// Cleared when a timeout or I/O error leaves the command stream untrustworthy.
+    healthy: AtomicBool,
 }
 
 /// Raw stdout/stderr of one sftp command window. `err` is empty on success.
@@ -89,32 +93,54 @@ pub struct ExecOutput {
     pub err: Vec<String>,
 }
 
+const UNHEALTHY_SESSION: &str =
+    "sftp session is no longer usable after a timeout, close, or I/O error; reopen it";
+
 fn marker_cmd(marker: &str) -> String {
     format!("!printf '{marker}\\n'")
 }
 
 impl SftpSession {
+    /// Kill the child, purge any late output, and permanently reject further
+    /// commands. Once a command window has been abandoned its marker may arrive
+    /// late, so reusing the stream would desynchronise responses (issues #47, #52).
+    fn fail(&self, message: String) -> String {
+        self.kill();
+        self.out.clear();
+        self.err.clear();
+        message
+    }
+
     fn exec(&self, cmd: &str, timeout: Duration) -> Result<ExecOutput, String> {
         let _guard = self.lock.lock().unwrap();
+        if !self.healthy.load(Ordering::Acquire) {
+            return Err(UNHEALTHY_SESSION.into());
+        }
         let out_start = self.out.len();
         let err_start = self.err.len();
         {
             let mut w = self.stdin.lock().unwrap();
             w.write_all(cmd.as_bytes())
-                .map_err(|e| format!("sftp write failed: {e}"))?;
+                .map_err(|e| self.fail(format!("sftp write failed: {e}")))?;
             w.write_all(b"\n")
-                .map_err(|e| format!("sftp write failed: {e}"))?;
+                .map_err(|e| self.fail(format!("sftp write failed: {e}")))?;
             let mc = marker_cmd(&self.marker);
             w.write_all(mc.as_bytes())
-                .map_err(|e| format!("sftp write failed: {e}"))?;
+                .map_err(|e| self.fail(format!("sftp write failed: {e}")))?;
             w.write_all(b"\n")
-                .map_err(|e| format!("sftp write failed: {e}"))?;
-            w.flush().map_err(|e| format!("sftp flush failed: {e}"))?;
+                .map_err(|e| self.fail(format!("sftp write failed: {e}")))?;
+            w.flush()
+                .map_err(|e| self.fail(format!("sftp flush failed: {e}")))?;
         }
 
         let marker = self.marker.clone();
         let deadline = Instant::now() + timeout;
         loop {
+            // `kill()` wakes this condvar so a concurrent close/error is not
+            // masked by a full command timeout (issue #57).
+            if !self.healthy.load(Ordering::Acquire) {
+                return Err(UNHEALTHY_SESSION.into());
+            }
             let found = {
                 let l = self.out.lines.lock().unwrap();
                 l.iter().position(|x| x == &marker)
@@ -131,12 +157,10 @@ impl SftpSession {
                 return Ok(ExecOutput { out, err });
             }
             if Instant::now() >= deadline {
-                self.out.clear();
-                self.err.clear();
-                return Err(format!(
+                return Err(self.fail(format!(
                     "sftp command timed out after {}s: {cmd}",
                     timeout.as_secs()
-                ));
+                )));
             }
             let l = self.out.lines.lock().unwrap();
             let _ = self
@@ -154,15 +178,27 @@ impl SftpSession {
         self.err.clear();
     }
 
+    /// Kill and reap the child, marking the session unusable. Reaping here
+    /// prevents zombies from every close/drop path (issue #56); waking waiters
+    /// lets an in-flight `exec()` fail promptly instead of sleeping out its
+    /// whole timeout (issue #57).
     fn kill(&self) {
+        self.healthy.store(false, Ordering::Release);
         if let Ok(mut c) = self.child.lock() {
             let _ = c.kill();
+            if let Err(e) = c.wait() {
+                crate::log::error("sftp_reap", &e.to_string());
+            }
         }
+        self.out.cv.notify_all();
     }
 }
 
 impl Drop for SftpSession {
     fn drop(&mut self) {
+        // Replacement under the same id and error paths can drop a session
+        // without an explicit close: never leak its authenticated child (#56).
+        self.kill();
         if let Some(f) = &self.askpass_file {
             let _ = std::fs::remove_file(f);
         }
@@ -170,12 +206,51 @@ impl Drop for SftpSession {
 }
 
 #[derive(Default)]
-pub struct SftpState(pub Mutex<HashMap<String, SftpSession>>);
+pub struct SftpState(pub Mutex<HashMap<String, Arc<SftpSession>>>);
 
 /// Quote a path for the sftp command lexer (double quotes + backslash escapes;
-/// no shell is involved on the receiving end).
-pub fn quote(path: &str) -> String {
-    format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
+/// no shell is involved on the receiving end). Control characters are rejected:
+/// `exec()` writes one command per line, so a newline in a "quoted" path could
+/// inject another command (issue #45).
+pub fn quote(path: &str) -> Result<String, String> {
+    if path.chars().any(char::is_control) {
+        return Err(format!(
+            "invalid path containing a control character: {path:?}"
+        ));
+    }
+    Ok(format!(
+        "\"{}\"",
+        path.replace('\\', "\\\\").replace('"', "\\\"")
+    ))
+}
+
+/// `chmod` accepts an octal mode token (`755`, `0644`, `4755`, …). Anything
+/// else — especially whitespace — must never reach the command stream (issues #46, #49).
+fn validate_mode(mode: &str) -> Result<&str, String> {
+    if (1..=4).contains(&mode.len()) && mode.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        Ok(mode)
+    } else {
+        Err(format!(
+            "invalid chmod mode {mode:?}: expected 1-4 octal digits"
+        ))
+    }
+}
+
+/// Validate the `uid[:gid]` token used by `chown` before interpolation (issues #46, #49).
+fn validate_uid(uid: &str) -> Result<&str, String> {
+    let all_digits =
+        |s: &str| !s.is_empty() && s.len() <= 10 && s.bytes().all(|b| b.is_ascii_digit());
+    let valid = uid
+        .split_once(':')
+        .is_some_and(|(u, g)| all_digits(u) && all_digits(g))
+        || all_digits(uid);
+    if valid {
+        Ok(uid)
+    } else {
+        Err(format!(
+            "invalid chown uid {uid:?}: expected digits or uid:gid"
+        ))
+    }
 }
 
 /// A parsed `ls -la` line. Columns: `perms nlink owner group size mon day
@@ -210,6 +285,26 @@ pub fn base_name(path: &str) -> &str {
     }
 }
 
+/// Return the byte offset of the 9th whitespace-delimited field (index 8),
+/// preserving every character inside that field (issue #68).
+fn ls_name_start(line: &str) -> Option<usize> {
+    let mut token_idx = 0usize;
+    let mut in_ws = true;
+    for (i, c) in line.char_indices() {
+        let is_ws = c.is_whitespace();
+        if in_ws && !is_ws {
+            token_idx += 1;
+            if token_idx == 9 {
+                return Some(i);
+            }
+            in_ws = false;
+        } else if !in_ws && is_ws {
+            in_ws = true;
+        }
+    }
+    None
+}
+
 pub fn parse_ls_line(line: &str) -> Option<SftpEntry> {
     let tok: Vec<&str> = line.split_whitespace().collect();
     if tok.len() < 9 {
@@ -217,7 +312,9 @@ pub fn parse_ls_line(line: &str) -> Option<SftpEntry> {
     }
     let size = tok[4].parse::<u64>().ok()?;
     let perms = tok[0];
-    let mut path = tok[8..].join(" ");
+    // Take the filename verbatim from the raw line. `split_whitespace` +
+    // `join(" ")` collapses repeated spaces, corrupting paths (issue #68).
+    let mut path = line[ls_name_start(line)?..].to_string();
     // For symlinks `ls -la` prints `link -> target`. The ` -> target` suffix is
     // display-only: every later op (rm/get/rm_r/F9) must use the link path
     // itself, so strip it once here and derive the display name from that.
@@ -295,13 +392,13 @@ fn rm_r(
     warns: &mut Vec<String>,
 ) -> Result<(), String> {
     if !is_dir {
-        let r = sess.exec(&format!("rm {}", quote(path)), Duration::from_secs(20))?;
+        let r = sess.exec(&format!("rm {}", quote(path)?), Duration::from_secs(20))?;
         if !r.err.is_empty() {
             warns.push(format!("{path}: {}", r.err.join("; ")));
         }
         return Ok(());
     }
-    let r = sess.exec(&format!("ls -la {}", quote(path)), Duration::from_secs(20))?;
+    let r = sess.exec(&format!("ls -la {}", quote(path)?), Duration::from_secs(20))?;
     if !r.err.is_empty() {
         warns.push(format!("{path}: {}", r.err.join("; ")));
         return Ok(());
@@ -319,7 +416,7 @@ fn rm_r(
         // k.path is the full path — sftp `ls` prints full paths.
         rm_r(sess, &k.path, k.is_dir, warns)?;
     }
-    let r = sess.exec(&format!("rmdir {}", quote(path)), Duration::from_secs(20))?;
+    let r = sess.exec(&format!("rmdir {}", quote(path)?), Duration::from_secs(20))?;
     if !r.err.is_empty() {
         warns.push(format!("{path}: {}", r.err.join("; ")));
     }
@@ -411,7 +508,9 @@ pub fn open(
         cmd.env("SSH_AUTH_SOCK", &sock);
     }
 
-    let mut askpass_file = None;
+    // The guard removes the file if spawn/pipe setup fails before the session
+    // owns it (issue #51).
+    let mut askpass_file = AskPassFile(None);
     if let Some(pw) = askpass_password {
         let (helper, file) = askpass_setup(id, &pw)?;
         cmd.env("SSH_ASKPASS", &helper);
@@ -419,24 +518,31 @@ pub fn open(
         // Any non-empty DISPLAY satisfies ssh's askpass engagement check.
         cmd.env("DISPLAY", ":0");
         cmd.env("NX_SFTP_ASKPASS_FILE", &file);
-        askpass_file = Some(file);
+        askpass_file = AskPassFile(Some(file));
     }
 
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to spawn sftp: {e}"))?;
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "sftp stdin unavailable".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "sftp stdout unavailable".to_string())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "sftp stderr unavailable".to_string())?;
+    let stdin = child.stdin.take().ok_or_else(|| {
+        let _ = child.kill();
+        let _ = child.wait();
+        "sftp stdin unavailable".to_string()
+    })?;
+    let stdout = child.stdout.take().ok_or_else(|| {
+        let _ = child.kill();
+        let _ = child.wait();
+        "sftp stdout unavailable".to_string()
+    })?;
+    let stderr = child.stderr.take().ok_or_else(|| {
+        let _ = child.kill();
+        let _ = child.wait();
+        "sftp stderr unavailable".to_string()
+    })?;
+
+    // All early-return paths above are past: the session now owns removing the
+    // askpass file on drop.
+    let askpass_file = askpass_file.release();
 
     let out = Arc::new(LineBuf::default());
     let err = Arc::new(LineBuf::default());
@@ -452,6 +558,7 @@ pub fn open(
         lock: Mutex::new(()),
         marker,
         askpass_file,
+        healthy: AtomicBool::new(true),
     };
 
     let hs = sess.exec("pwd", Duration::from_secs(20));
@@ -491,14 +598,18 @@ pub fn sftp_open(
     password: Option<String>,
 ) -> Result<String, String> {
     let (sess, cwd) = open(&id, &spec, password)?;
-    state.0.lock().unwrap().insert(id, sess);
+    // Arc lets commands hold a session without holding the map mutex, so one
+    // slow transfer cannot block every other tab (issue #57).
+    state.0.lock().unwrap().insert(id, Arc::new(sess));
     Ok(cwd)
 }
 
 #[tauri::command]
 pub fn sftp_close(state: State<'_, SftpState>, id: String) -> Result<(), String> {
-    let mut map = state.0.lock().unwrap();
-    if let Some(s) = map.remove(&id) {
+    // Release the map lock before killing/reaping: an in-flight `exec()` may
+    // still hold an Arc, but no other tab is blocked (issues #56, #57).
+    let removed = state.0.lock().unwrap().remove(&id);
+    if let Some(s) = removed {
         s.kill();
     }
     Ok(())
@@ -509,10 +620,19 @@ pub fn sftp_list(
     state: State<'_, SftpState>,
     id: String,
     path: String,
+    timeout_secs: Option<u64>,
 ) -> Result<Vec<SftpEntry>, String> {
-    let map = state.0.lock().unwrap();
-    let sess = map.get(&id).ok_or("unknown sftp session")?;
-    let r = sess.exec(&format!("ls -la {}", quote(&path)), Duration::from_secs(20))?;
+    // Clone the Arc and drop the map lock before the blocking `exec()`
+    // (issue #57).
+    let sess = state
+        .0
+        .lock()
+        .unwrap()
+        .get(&id)
+        .cloned()
+        .ok_or("unknown sftp session")?;
+    let timeout = Duration::from_secs(timeout_secs.unwrap_or(20).max(10));
+    let r = sess.exec(&format!("ls -la {}", quote(&path)?), timeout)?;
     if !r.err.is_empty() {
         return Err(r.err.join(" | "));
     }
@@ -528,22 +648,39 @@ pub fn sftp_op(
     op: SftpOp,
     timeout_secs: Option<u64>,
 ) -> Result<ExecOutput, String> {
-    let map = state.0.lock().unwrap();
-    let sess = map.get(&id).ok_or("unknown sftp session")?;
+    // Same as `sftp_list`: never hold the global map lock across `exec()`
+    // (issue #57).
+    let sess = state
+        .0
+        .lock()
+        .unwrap()
+        .get(&id)
+        .cloned()
+        .ok_or("unknown sftp session")?;
     let timeout = Duration::from_secs(timeout_secs.unwrap_or(20).max(10));
     let cmd = match &op {
-        SftpOp::Mkdir { path } => format!("mkdir {}", quote(path)),
-        SftpOp::Rmdir { path } => format!("rmdir {}", quote(path)),
-        SftpOp::Rm { path } => format!("rm {}", quote(path)),
-        SftpOp::Rename { from, to } => format!("rename {} {}", quote(from), quote(to)),
-        SftpOp::Chmod { mode, path } => format!("chmod {mode} {}", quote(path)),
-        SftpOp::Chown { uid, path } => format!("chown {uid} {}", quote(path)),
-        SftpOp::Symlink { target, link } => format!("symlink {} {}", quote(target), quote(link)),
-        SftpOp::Get { remote, local } => format!("get -r {} {}", quote(remote), quote(local)),
-        SftpOp::Put { local, remote } => format!("put -r {} {}", quote(local), quote(remote)),
+        SftpOp::Mkdir { path } => format!("mkdir {}", quote(path)?),
+        SftpOp::Rmdir { path } => format!("rmdir {}", quote(path)?),
+        SftpOp::Rm { path } => format!("rm {}", quote(path)?),
+        SftpOp::Rename { from, to } => format!("rename {} {}", quote(from)?, quote(to)?),
+        SftpOp::Chmod { mode, path } => {
+            format!("chmod {} {}", validate_mode(mode)?, quote(path)?)
+        }
+        SftpOp::Chown { uid, path } => {
+            format!("chown {} {}", validate_uid(uid)?, quote(path)?)
+        }
+        SftpOp::Symlink { target, link } => {
+            format!("symlink {} {}", quote(target)?, quote(link)?)
+        }
+        SftpOp::Get { remote, local } => {
+            format!("get -r {} {}", quote(remote)?, quote(local)?)
+        }
+        SftpOp::Put { local, remote } => {
+            format!("put -r {} {}", quote(local)?, quote(remote)?)
+        }
         SftpOp::RmR { path, is_dir, .. } => {
             let mut warns = Vec::new();
-            rm_r(sess, path, *is_dir, &mut warns)?;
+            rm_r(sess.as_ref(), path, *is_dir, &mut warns)?;
             return if warns.is_empty() {
                 Ok(ExecOutput {
                     out: Vec::new(),
@@ -627,6 +764,20 @@ mod tests {
     }
 
     #[test]
+    fn preserves_repeated_spaces_in_file_names() {
+        let e = entry("-rw-r--r--   1 sam  sam     1234 Jan  5 10:30 /tmp/report  final.txt");
+        assert_eq!(e.name, "report  final.txt");
+        assert_eq!(e.path, "/tmp/report  final.txt");
+
+        let l = entry(
+            "lrwxrwxrwx   1 sam  sam       19 Jan  5 10:30 /tmp/my  link -> /tmp/target  dir",
+        );
+        assert!(l.is_link);
+        assert_eq!(l.name, "my  link");
+        assert_eq!(l.path, "/tmp/my  link");
+    }
+
+    #[test]
     fn skips_total_and_short_lines() {
         assert!(parse_ls_line("total 512").is_none());
         assert!(parse_ls_line("").is_none());
@@ -636,9 +787,74 @@ mod tests {
 
     #[test]
     fn quote_escapes_double_quotes_and_backslashes() {
-        assert_eq!(quote("plain"), "\"plain\"");
-        assert_eq!(quote("a b"), "\"a b\"");
-        assert_eq!(quote("say \"hi\""), "\"say \\\"hi\\\"\"");
+        assert_eq!(quote("plain").unwrap(), "\"plain\"");
+        assert_eq!(quote("a b").unwrap(), "\"a b\"");
+        assert_eq!(quote("say \"hi\"").unwrap(), "\"say \\\"hi\\\"\"");
+    }
+
+    #[test]
+    fn quote_rejects_control_characters() {
+        for path in ["a\nb", "a\rb", "a\0b", "a\u{1b}b"] {
+            assert!(
+                quote(path).is_err(),
+                "accepted control character in {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_mode_and_uid_before_command_building() {
+        assert_eq!(validate_mode("755").unwrap(), "755");
+        assert_eq!(validate_mode("0644").unwrap(), "0644");
+        assert_eq!(validate_mode("4755").unwrap(), "4755");
+        for mode in ["", "8", "u+x", "755\nchown 0 /tmp", "12345"] {
+            assert!(validate_mode(mode).is_err(), "accepted mode {mode:?}");
+        }
+
+        assert_eq!(validate_uid("0").unwrap(), "0");
+        assert_eq!(validate_uid("1000").unwrap(), "1000");
+        assert_eq!(validate_uid("1000:1000").unwrap(), "1000:1000");
+        for uid in ["", "root", "-1\nrm /tmp", "1000:", ":1000", "99999999999"] {
+            assert!(validate_uid(uid).is_err(), "accepted uid {uid:?}");
+        }
+    }
+
+    #[test]
+    fn timeout_marks_session_unhealthy() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sleep child");
+        let stdin = child.stdin.take().unwrap();
+        let out = Arc::new(LineBuf::default());
+        let err = Arc::new(LineBuf::default());
+        spawn_reader(child.stdout.take().unwrap(), out.clone());
+        spawn_reader(child.stderr.take().unwrap(), err.clone());
+        let sess = SftpSession {
+            child: Mutex::new(child),
+            stdin: Mutex::new(stdin),
+            out,
+            err,
+            lock: Mutex::new(()),
+            marker: "NXSFTPEND_test".into(),
+            askpass_file: None,
+            healthy: AtomicBool::new(true),
+        };
+
+        let message = sess.fail("timed out".into());
+        assert_eq!(message, "timed out");
+        assert!(!sess.healthy.load(Ordering::Acquire));
+        let err = sess.exec("pwd", Duration::from_millis(10)).unwrap_err();
+        assert!(err.contains("reopen it"), "unexpected error: {err}");
+        let mut child = sess.child.lock().unwrap();
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "failed child was not reaped"
+        );
+        let _ = child.wait();
     }
 
     #[test]
