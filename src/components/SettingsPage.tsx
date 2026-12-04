@@ -429,7 +429,7 @@ export function SettingsPage({ ui, onPatch, onPatchTerminal, onPatchTransfer, on
               <div><b>F5–F9</b> Commander copy / move / mkdir / delete / properties</div>
             </div>
             <p className="note">
-              NuxSSHTerm v0.5.4 — modernized UI on the real Tauri backend: sessions via system OpenSSH over
+              NuxSSHTerm v0.5.5 — modernized UI on the real Tauri backend: sessions via system OpenSSH over
               a PTY, SFTP commander, encrypted vault and ssh-agent manager included.
             </p>
           </div>

@@ -859,7 +859,7 @@ export default function App() {
             kind: "info",
             title: "About NuxSSHTerm",
             message:
-              "NuxSSHTerm — v0.5.4.\n\n" +
+              "NuxSSHTerm — v0.5.5.\n\n" +
               "A native Linux reimplementation of WinSSHTerm (no Wine).\n" +
               "Sessions via system OpenSSH over a PTY; UI modelled on WinSSHTerm 2.43.x.\n" +
               "Modernized chrome: tileable panes, draggable tabs, persisted appearance settings.",
