@@ -55,8 +55,7 @@
         "base-uri": ["'self'"],
         "frame-ancestors": ["'none'"],
         "form-action": ["'self'"]
-      },
-      "freezePrototype": true
+      }
     }
   },
   "bundle": {
