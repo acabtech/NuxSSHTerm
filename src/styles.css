@@ -271,6 +271,15 @@ body.rail-resizing .rail-resize-handle { background: var(--accent); }
   background: var(--accent-soft);
   outline: 1px solid rgba(59, 130, 246, 0.35);
 }
+/* drag-and-drop drop target (issue #79): session being re-filed into a folder */
+.tree-row.drop-into,
+.tree.drop-into {
+  background: var(--accent-soft);
+  outline: 2px dashed var(--accent);
+  outline-offset: -2px;
+}
+.tree-row.drop-into .label { color: var(--text); }
+.tree.drop-into { border-radius: var(--radius); }
 .caret { width: 12px; flex: 0 0 12px; color: var(--muted); font-size: 9px; cursor: pointer; text-align: center; }
 .caret.spacer { cursor: default; }
 .ico { display: inline-flex; flex: 0 0 auto; }
@@ -435,7 +444,9 @@ body.rail-resizing .rail-resize-handle { background: var(--accent); }
 .split { display: flex; width: 100%; height: 100%; gap: 6px; min-height: 0; min-width: 0; }
 .split.row { flex-direction: row; }
 .split.col { flex-direction: column; }
-.split-child { min-width: 0; min-height: 0; display: flex; flex: 1; position: relative; }
+.split-child { min-width: 0; min-height: 0; display: flex; flex: 1; position: relative; transition: flex-grow 100ms ease-out; }
+/* Gutter drags must track the pointer 1:1 — no animation while resizing. */
+.split[data-resizing] .split-child { transition: none; }
 
 .gutter { flex: 0 0 6px; border-radius: 3px; background: transparent; }
 .gutter.v { cursor: col-resize; }
@@ -455,6 +466,17 @@ body.rail-resizing .rail-resize-handle { background: var(--accent); }
 }
 .pane.active { border-color: rgba(59, 130, 246, 0.55); }
 .pane.drag-over { outline: 2px dashed var(--accent); outline-offset: -2px; }
+/* Pane minimized by a maximized sibling (issue #79): hide the tool buttons
+   (the strip is a few percent wide) — clicking anywhere promotes it. */
+.pane.minimized .pane-tools { display: none; }
+.pane.minimized .pane-head { justify-content: flex-start; padding: 4px 6px; }
+.pane.minimized .pane-title { color: var(--text); }
+/* The minimized terminal keeps its pre-minimize canvas size (the refit is
+   skipped to preserve wrapping), and that oversized composited canvas can
+   hijack click hit-testing around the strip in WebKitGTK. Make the whole
+   minimized body click-transparent: clicks fall through to the pane itself,
+   which activates the pane reliably. */
+.pane.minimized .pane-slot { pointer-events: none; }
 .pane-head {
   display: flex;
   align-items: center;

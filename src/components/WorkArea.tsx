@@ -4,25 +4,34 @@
 //
 // Drag and drop:
 //   * a tab dragged onto a pane   → move that tab into the pane (swap)
+//   * a session dragged from the Connections sidebar onto a pane → open it there
 //   * a tab dragged onto a gutter → split the neighbor pane, drop tab inside
 //   * gutters are mouse-draggable to resize the split they sit in.
+//
+// Maximize (issue #18 / #79): the maximized pane takes the work area minus a
+// configurable minimum share that the other panes keep, so they remain
+// visible as narrow strips. Clicking one of those strips moves the maximize
+// to the clicked pane instead of hiding it.
 
 import { useCallback, useRef, useState } from "react";
 import type { LayoutNode } from "../types";
 import type { Tab } from "../types";
-import { collectLeaves } from "../hooks/useLayout";
+import { applyZoomSizes, collectLeaves } from "../hooks/useLayout";
+import { DND_SESSION, DND_TAB } from "../lib/dnd";
 import { Icon } from "./Icon";
 
-export const DND_TAB = "text/nux-tab";
+export { DND_TAB };
 
 interface WorkAreaProps {
   node: LayoutNode;
   tabs: Tab[];
   activeLeafId: string | null;
-  /** Leaf currently maximized (issue #18); when set only that pane renders full-size. */
+  /** Leaf currently maximized (issue #18); siblings stay visible at a minimum share (issue #79). */
   zoomedLeafId: string | null;
   /** Minimum share (%) a split sibling keeps during gutter drags (issue #18). */
   minPaneSize: number;
+  /** Share (%) non-maximized panes keep while one pane is maximized (issue #79). */
+  minimizedPaneSize: number;
   onSplit: (leafId: string, dir: "row" | "col") => void;
   onClosePane: (leafId: string) => void;
   onMoveTab: (leafId: string, tabId: string) => void;
@@ -33,6 +42,13 @@ interface WorkAreaProps {
   onNewShell: () => void;
   /** Toggle maximize/zoom for a leaf (issue #18). */
   onToggleZoom: (leafId: string) => void;
+  /**
+   * A pane was clicked: focus it (and make its tab current); while another
+   * pane is maximized, move the maximize here (issue #79).
+   */
+  onActivateLeaf: (leafId: string, tabId: string | null) => void;
+  /** A session from the Connections sidebar was dropped onto a pane. */
+  onDropSession: (leafId: string, sessionPath: number[]) => void;
 }
 
 function leafTab(tabs: Tab[], node: Extract<LayoutNode, { kind: "leaf" }>): Tab | undefined {
@@ -49,12 +65,13 @@ export function WorkArea(props: WorkAreaProps) {
     return <SplitPane {...props} node={node} render={render} />;
   };
 
-  // Maximized pane (issue #18): render only the zoomed leaf, full-size.
-  const zoomed = props.zoomedLeafId
-    ? collectLeaves(props.node).find((l) => l.id === props.zoomedLeafId)
-    : undefined;
-  const tile = zoomed ? <div className="tile-area zoomed">{render(zoomed)}</div> : <div className="tile-area">{render(props.node)}</div>;
-  return tile;
+  // Maximized pane (issue #18/#79): keep rendering the whole tree, but clamp
+  // the siblings along the path to the zoomed leaf to `minimizedPaneSize`%
+  // so they stay visible as narrow strips. The stored layout is unchanged —
+  // this is a render-time adjustment (applyZoomSizes).
+  const zoomed = props.zoomedLeafId ?? null;
+  const shown = zoomed ? applyZoomSizes(props.node, zoomed, props.minimizedPaneSize) : props.node;
+  return <div className={`tile-area${zoomed ? " zoomed" : ""}`}>{render(shown)}</div>;
 }
 
 /* ------------------------------- leaf pane ------------------------------- */
@@ -71,10 +88,14 @@ function LeafPane({
   onSlot,
   onNewShell,
   onToggleZoom,
+  onActivateLeaf,
+  onDropSession,
 }: WorkAreaProps & { node: Extract<LayoutNode, { kind: "leaf" }>; canClose: boolean }) {
-  const [over, setOver] = useState(false);
+  const [over, setOver] = useState<"none" | "tab" | "session">("none");
   const tab = leafTab(tabs, node);
   const active = activeLeafId === node.id;
+  const zoomed = zoomedLeafId === node.id;
+  const minimized = zoomedLeafId !== null && !zoomed;
 
   const slotCb = useCallback(
     (el: HTMLElement | null) => {
@@ -83,22 +104,47 @@ function LeafPane({
     [node.id, onSlot],
   );
 
+  const dropPath = (key: string): number[] | null => {
+    const parts = key.split(".").map((n) => Number.parseInt(n, 10));
+    return parts.length > 0 && parts.every((n) => Number.isInteger(n) && n >= 0) ? parts : null;
+  };
+
   return (
     <div
-      className={`pane${active ? " active" : ""}${over ? " drag-over" : ""}${zoomedLeafId === node.id ? " zoomed" : ""}`}
+      className={`pane${active ? " active" : ""}${over !== "none" ? " drag-over" : ""}${zoomed ? " zoomed" : ""}${minimized ? " minimized" : ""}`}
+      // Click anywhere in a pane to focus it; while a pane is maximized this
+      // also moves the maximize to the clicked pane (issue #79). Capture
+      // phase so xterm's application-mouse-mode handler (which stops
+      // propagation) can't swallow the click. Skip clicks that land on the
+      // pane-head tools so their buttons keep their own single-click
+      // semantics.
+      onMouseDownCapture={(e) => {
+        if ((e.target as HTMLElement).closest(".pane-tools")) return;
+        onActivateLeaf(node.id, tab?.id ?? null);
+      }}
       onDragOver={(e) => {
         if (e.dataTransfer.types.includes(DND_TAB)) {
           e.preventDefault();
-          setOver(true);
+          setOver("tab");
+        } else if (e.dataTransfer.types.includes(DND_SESSION)) {
+          e.preventDefault();
+          setOver("session");
         }
       }}
-      onDragLeave={() => setOver(false)}
+      onDragLeave={() => setOver("none")}
       onDrop={(e) => {
-        setOver(false);
+        setOver("none");
         const dragged = e.dataTransfer.getData(DND_TAB);
         if (dragged) {
           e.preventDefault();
           onMoveTab(node.id, dragged);
+          return;
+        }
+        const sessionKey = e.dataTransfer.getData(DND_SESSION);
+        if (sessionKey) {
+          e.preventDefault();
+          const path = dropPath(sessionKey);
+          if (path) onDropSession(node.id, path);
         }
       }}
     >
@@ -106,8 +152,7 @@ function LeafPane({
         <span className="pane-title">
           {tab ? (
             <>
-              <Icon name={tab.kind === "commander" ? "transfer" : "terminal"} size={13} />{" "}
-              {tab.kind === "commander" ? "SFTP Commander" : "Terminal"} — {tab.title}
+              <Icon name={tab.kind === "commander" ? "transfer" : "terminal"} size={13} /> {tab.title}
             </>
           ) : (
             "Empty pane"
@@ -116,12 +161,12 @@ function LeafPane({
         <div className="pane-tools">
           <button
             className="icon-btn"
-            title={zoomedLeafId === node.id ? "Restore pane (un-maximize)" : "Maximize pane"}
-            aria-label={zoomedLeafId === node.id ? "Restore pane" : "Maximize pane"}
+            title={zoomed ? "Restore pane (un-maximize)" : "Maximize pane"}
+            aria-label={zoomed ? "Restore pane" : "Maximize pane"}
             onClick={() => onToggleZoom(node.id)}
           >
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-              {zoomedLeafId === node.id ? (
+              {zoomed ? (
                 <>
                   <path d="M9 3H3v6M15 21h6v-6" />
                   <path d="M3 3l7 7M21 21l-7-7" />
@@ -177,6 +222,7 @@ function SplitPane({
 
   const startResize = (e: React.MouseEvent, gutter: number, splitEl: HTMLElement) => {
     e.preventDefault();
+    splitEl.dataset.resizing = "1";
     dragRef.current = {
       gutter,
       rect: splitEl.getBoundingClientRect(),
@@ -200,6 +246,8 @@ function SplitPane({
     };
     const up = () => {
       dragRef.current = null;
+      splitEl.dataset.resizing = "";
+      delete splitEl.dataset.resizing;
       window.removeEventListener("mousemove", move);
       window.removeEventListener("mouseup", up);
     };

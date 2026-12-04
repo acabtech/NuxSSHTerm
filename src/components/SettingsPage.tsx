@@ -174,6 +174,21 @@ export function SettingsPage({ ui, onPatch, onPatchTerminal, onPatchTransfer, on
                 Applies to newly started drags.
               </div>
             </label>
+            <label>
+              Minimized pane size while a pane is maximized ({ui.minimizedPaneSize}%)
+              <input
+                type="range"
+                min={2}
+                max={40}
+                step={1}
+                value={ui.minimizedPaneSize}
+                onChange={(e) => onPatch({ minimizedPaneSize: parseInt(e.target.value, 10) })}
+              />
+              <div className="note">
+                While one pane is maximized, the other panes shrink to this share (of the maximized
+                pane's split direction) but stay visible, with terminal word-wrap untouched.
+              </div>
+            </label>
             {ui.sidebar.collapseMode === "hover" && (
               <label>
                 Collapse delay (

@@ -42,12 +42,119 @@ export function insertAt(
   );
 }
 
+/** Insert `node` at the exact child position described by `path`. */
+function insertAtIndex(
+  tree: SessionNode[],
+  path: number[],
+  node: SessionNode,
+): SessionNode[] {
+  if (path.length === 0) return [...tree, node];
+  const [i, ...rest] = path;
+  if (rest.length === 0) {
+    const children = [...tree];
+    children.splice(Math.max(0, Math.min(i, children.length)), 0, node);
+    return children;
+  }
+  return tree.map((n, idx) =>
+    idx !== i ? n : { ...n, expanded: true, children: insertAtIndex(n.children, rest, node) },
+  );
+}
+
 /** Return a new tree with the node at `path` removed. */
 export function removeAt(tree: SessionNode[], path: number[]): SessionNode[] {
   if (path.length === 0) return tree;
   const [i, ...rest] = path;
   if (rest.length === 0) return tree.filter((_, idx) => idx !== i);
   return tree.map((n, idx) => (idx !== i ? n : { ...n, children: removeAt(n.children, rest) }));
+}
+
+/** True if `path` is `ancestor` itself or lies underneath it. */
+export function pathIsWithin(path: number[], ancestor: number[]): boolean {
+  if (ancestor.length > path.length) return false;
+  return ancestor.every((v, i) => path[i] === v);
+}
+
+/**
+ * Adjust a path that was computed against the pre-removal tree so it stays
+ * valid after `removeAt(tree, from)`: removing `from` shifts only the
+ * siblings of `from` — i.e. indices at level `from.length - 1` under the
+ * same parent prefix — so the destination only moves if it descends through
+ * that parent and sits after `from` there.
+ */
+function shiftPathAfterRemoval(from: number[], to: number[]): number[] {
+  const out = [...to];
+  const k = from.length - 1;
+  for (let i = 0; i < k; i++) {
+    if (from[i] !== out[i]) return out;
+  }
+  if (out[k] > from[k]) out[k] -= 1;
+  return out;
+}
+
+/**
+ * Move the node at `from` into the folder at `toParent` (appended last).
+ * The moved subtree keeps its object references, so vault keys tracked by
+ * reference (see `connectionRefKeys`) survive the move. The caller must
+ * ensure `toParent` is not inside `from`.
+ */
+export function moveAt(tree: SessionNode[], from: number[], toParent: number[]): SessionNode[] {
+  const node = getAt(tree, from);
+  if (!node) return tree;
+  const target = shiftPathAfterRemoval(from, toParent);
+  return insertAt(removeAt(tree, from), target, node);
+}
+
+/**
+ * Move the node at `from` so it sits directly after the node at `targetPath`
+ * (same parent, next sibling position) — the natural result of dropping a
+ * session onto another session. Position math runs after the removal, so
+ * `shiftPathAfterRemoval` keeps the destination stable.
+ */
+export function moveBeside(
+  tree: SessionNode[],
+  from: number[],
+  targetPath: number[],
+): SessionNode[] {
+  const node = getAt(tree, from);
+  if (!node) return tree;
+  const dest = shiftPathAfterRemoval(from, targetPath);
+  // "After" the target: one position past its (post-removal) index. An empty
+  // destination path means the tree root — just append at the end.
+  if (dest.length > 0) dest[dest.length - 1] += 1;
+  return insertAtIndex(removeAt(tree, from), dest, node);
+}
+
+/** Find the numeric path of an exact node object reference (identity walk). */
+export function findPathByRef(tree: SessionNode[], ref: SessionNode): number[] | null {
+  const walk = (nodes: SessionNode[], prefix: number[]): number[] | null => {
+    for (let i = 0; i < nodes.length; i++) {
+      const path = [...prefix, i];
+      if (nodes[i] === ref) return path;
+      const hit = walk(nodes[i].children, path);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  return walk(tree, []);
+}
+
+/**
+ * Vault path key for every connection, tracked by node object reference.
+ * Structure-only edits (moving a session between folders) keep references,
+ * so comparing before/after maps yields exactly the connections whose name
+ * path — and therefore vault key — changed.
+ */
+export function connectionRefKeys(tree: SessionNode[]): Map<SessionNode, string> {
+  const out = new Map<SessionNode, string>();
+  const walk = (nodes: SessionNode[], prefix: string[]) => {
+    for (const n of nodes) {
+      const p = [...prefix, n.name];
+      if (n.type === "Connection") out.set(n, p.join("/"));
+      walk(n.children, p);
+    }
+  };
+  walk(tree, []);
+  return out;
 }
 
 /** Count connection (host) nodes in the tree. */

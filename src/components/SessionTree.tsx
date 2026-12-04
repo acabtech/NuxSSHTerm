@@ -1,4 +1,6 @@
+import { useState } from "react";
 import type { SessionNode } from "../types";
+import { DND_SESSION } from "../lib/dnd";
 
 function FolderIcon({ open }: { open: boolean }) {
   return (
@@ -32,6 +34,12 @@ export interface TreeCallbacks {
   onContextMenu: (e: React.MouseEvent, path: number[]) => void;
   /** Toggle the favorite/pinned flag of a connection (issue #24). */
   onToggleFavorite: (path: number[]) => void;
+  /**
+   * Drag and drop (issue #79): move the node at `from` — dropped onto the
+   * row at `to`. `into` is true for folder rows (file inside it) and false
+   * for connection rows / the tree root (file as a sibling there).
+   */
+  onMoveSession: (from: number[], to: number[], into: boolean) => void;
 }
 
 function Row({
@@ -51,16 +59,49 @@ function Row({
   const isContainer = node.type === "Container";
   const resolved = isContainer || node.hostname !== "";
   const selected = selectedKey === key;
+  const [dropHint, setDropHint] = useState(false);
+  const isDragging = (e: React.DragEvent) => e.dataTransfer.types.includes(DND_SESSION);
 
   return (
     <>
       <div
-        className={`tree-row${selected ? " selected" : ""}`}
+        className={`tree-row${selected ? " selected" : ""}${dropHint ? " drop-into" : ""}`}
         style={{ paddingLeft: 4 + depth * 14 }}
+        draggable
+        onDragStart={(e) => {
+          e.dataTransfer.setData(DND_SESSION, key);
+          e.dataTransfer.effectAllowed = "move";
+        }}
+        onDragEnd={() => setDropHint(false)}
         onMouseDown={() => cb.onSelect(path)}
         onDoubleClick={() => (isContainer ? cb.onToggle(path) : cb.onOpen(path))}
         onContextMenu={(e) => cb.onContextMenu(e, path)}
-        title={isContainer ? node.name : `${node.name} — ${node.username || "?"}@${node.hostname || "unresolved"}:${node.port || "22"}`}
+        onDragOver={(e) => {
+          if (!isDragging(e)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          setDropHint(true);
+        }}
+        onDragLeave={() => setDropHint(false)}
+        onDrop={(e) => {
+          setDropHint(false);
+          const fromKey = e.dataTransfer.getData(DND_SESSION);
+          if (!fromKey || fromKey === key) return;
+          e.preventDefault();
+          e.stopPropagation();
+          // Folders take the dropped node inside; connections re-file it as a
+          // sibling in the connection's parent folder.
+          cb.onMoveSession(
+            fromKey.split(".").map((n) => Number.parseInt(n, 10)),
+            path,
+            isContainer,
+          );
+        }}
+        title={
+          isContainer
+            ? node.name
+            : `${node.name} — ${node.username || "?"}@${node.hostname || "unresolved"}:${node.port || "22"}`
+        }
       >
         <span
           className={`caret${isContainer ? "" : " spacer"}`}
@@ -107,8 +148,32 @@ export function SessionTree({
   cb: TreeCallbacks;
 }) {
   const selectedKey = selectedPath ? selectedPath.join(".") : null;
+  const [rootHint, setRootHint] = useState(false);
   return (
-    <div className="tree">
+    <div
+      className={`tree${rootHint ? " drop-into" : ""}`}
+      onDragOver={(e) => {
+        if (!e.dataTransfer.types.includes(DND_SESSION)) return;
+        // Only claim the drop when the pointer is on empty tree background,
+        // not over a row (rows stopPropagation on their own dragover).
+        if ((e.target as HTMLElement).closest(".tree-row")) return;
+        e.preventDefault();
+        setRootHint(true);
+      }}
+      onDragLeave={() => setRootHint(false)}
+      onDrop={(e) => {
+        setRootHint(false);
+        const fromKey = e.dataTransfer.getData(DND_SESSION);
+        if (!fromKey) return;
+        if ((e.target as HTMLElement).closest(".tree-row")) return;
+        e.preventDefault();
+        cb.onMoveSession(
+          fromKey.split(".").map((n) => Number.parseInt(n, 10)),
+          [],
+          false,
+        );
+      }}
+    >
       {tree.map((n, i) => (
         <Row key={i} node={n} path={[i]} depth={0} selectedKey={selectedKey} cb={cb} />
       ))}
