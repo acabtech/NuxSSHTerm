@@ -257,8 +257,11 @@ export default function App() {
     }
   }, [layout, activeLeafId, currentTabId]);
 
-  // tabId -> portal target (the leaf slot currently showing it, or null = parked)
-  const targetForTabId = useMemo(() => {
+  // tabId -> the leaf slot currently showing it (null = parked). TabContent
+  // moves its stable per-tab container into this slot imperatively, so
+  // changing slots never unmounts the React subtree or disturbs the live
+  // PTY/SFTP session behind it.
+  const slotForTabId = useMemo(() => {
     const out: Record<string, HTMLElement | null> = {};
     for (const l of collectLeaves(layout)) {
       out[l.tabId ?? ""] = l.tabId ? slotEls.current.get(l.id) ?? null : null;
@@ -849,14 +852,15 @@ export default function App() {
     >
       <MenuBar menus={menus} page={page} />
 
-      {/* Every live tab view mounts exactly once, here; portals relocate the
-          DOM into the active pane slots. */}
+      {/* Every live tab view mounts exactly once, here. Each TabContent owns
+          a stable per-tab container div that is parked inside the stage and
+          imperatively moved into the active pane slot — see TabContent.tsx. */}
       <div className="content-stage" aria-hidden={page === "settings"}>
         {tabs.map((t) => (
           <TabContent
             key={t.id}
             tab={t}
-            target={targetForTabId[t.id] ?? null}
+            slot={slotForTabId[t.id] ?? null}
             active={t.id === currentTabId && page === "workspace"}
             term={ui.terminal}
             transfer={ui.transfer}
