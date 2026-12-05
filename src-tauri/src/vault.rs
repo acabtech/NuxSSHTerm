@@ -388,12 +388,17 @@ fn auto_unlock_key() -> Result<([u8; KEY_LEN], String), String> {
     let mut kek = kek_from_api_key(&key);
     let plain = open_with_key(&kek, &nonce, &wrapped);
     kek.zeroize();
-    let plain = plain?;
+    let mut plain = plain?;
+    // The unwrapped 32-byte vault key sits in this heap buffer; wipe it on
+    // every path once copied out (issue #81), like `kek` above and the
+    // returned zeroizing key.
     if plain.len() != KEY_LEN {
+        plain.zeroize();
         return Err("unwrapped vault key has the wrong length".into());
     }
     let mut vault_key = [0u8; KEY_LEN];
     vault_key.copy_from_slice(&plain);
+    plain.zeroize();
     Ok((vault_key, record.id))
 }
 

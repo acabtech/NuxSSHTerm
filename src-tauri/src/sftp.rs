@@ -431,7 +431,11 @@ fn askpass_setup(id: &str, password: &str) -> Result<(PathBuf, PathBuf), String>
         let _ =
             std::fs::set_permissions(&helper, std::os::unix::fs::PermissionsExt::from_mode(0o700));
     }
-    let file = dir.join(format!(".sftp-askpass-{}", sanitize_id(id)));
+    // Unique per session, not just per id: a replacement session under the
+    // same id writes its own file before the old session's Drop removes its
+    // own, so the old drop can never unlink the new secret (issue #79).
+    let token = rand::random::<u64>();
+    let file = dir.join(format!(".sftp-askpass-{}-{token}", sanitize_id(id)));
     crate::pty::write_secret_file(&file, password)?;
     Ok((helper, file))
 }

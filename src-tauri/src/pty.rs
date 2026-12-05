@@ -81,7 +81,7 @@ fn size(cols: u16, rows: u16) -> PtySize {
 /// holding the password; `SSH_ASKPASS_REQUIRE=force` makes ssh use it even
 /// though the session has a controlling PTY (it would otherwise prompt on the
 /// terminal and ignore askpass).
-fn askpass_setup(id: &str, password: &str) -> Result<(PathBuf, PathBuf), String> {
+fn askpass_setup(id: &str, password: &str, token: u64) -> Result<(PathBuf, PathBuf), String> {
     let dir = crate::store::config_dir();
     let helper = dir.join("pty-askpass.sh");
     if !helper.exists() {
@@ -99,7 +99,10 @@ fn askpass_setup(id: &str, password: &str) -> Result<(PathBuf, PathBuf), String>
             }
         })
         .collect();
-    let file = dir.join(format!(".pty-askpass-{safe_id}"));
+    // Unique per session, not just per id: a replacement session under the
+    // same id writes its own file before the old session's Drop removes its
+    // own, so the old drop can never unlink the new secret (issue #79).
+    let file = dir.join(format!(".pty-askpass-{safe_id}-{token}"));
     write_secret_file(&file, password)?;
     Ok((helper, file))
 }
@@ -121,8 +124,18 @@ pub(crate) fn write_secret_file(path: &std::path::Path, contents: &str) -> Resul
     let mut f = opts
         .open(path)
         .map_err(|e| format!("failed to create secret file {}: {e}", path.display()))?;
-    f.write_all(contents.as_bytes())
-        .map_err(|e| format!("failed to write secret file {}: {e}", path.display()))
+    // On a mid-write failure (disk full/EIO), don't leave a partially written
+    // plaintext secret on disk: nothing else cleans up yet, since callers
+    // only construct the RAII guard after this returns (issue #80).
+    if let Err(e) = f.write_all(contents.as_bytes()) {
+        drop(f);
+        let _ = std::fs::remove_file(path);
+        return Err(format!(
+            "failed to write secret file {}: {e}",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// RAII guard for a temporary askpass password file: removes the file on drop
@@ -234,9 +247,14 @@ pub fn pty_open(
     // Suppressed for `agent_only` (askpass_password stays None above).
     // The guard removes the file if any later step fails before the session
     // owns it (issue #50).
+    // Per-session token: assigned before the askpass file is created so the
+    // secret filename is unique per session, not just per id (issue #79);
+    // also distinguishes successive sessions reusing the same tab id so a
+    // stale reader cannot remove its replacement (issue #55).
+    let token = NEXT_SESSION_TOKEN.fetch_add(1, Ordering::Relaxed);
     let mut askpass_file = AskPassFile(None);
     if !local_shell && let Some(pw) = askpass_password {
-        let (helper, file) = askpass_setup(&id, &pw)?;
+        let (helper, file) = askpass_setup(&id, &pw, token)?;
         cmd.env("SSH_ASKPASS", &helper);
         cmd.env("SSH_ASKPASS_REQUIRE", "force");
         // Any non-empty DISPLAY satisfies ssh's askpass engagement check.
@@ -275,7 +293,6 @@ pub fn pty_open(
     // askpass file on drop.
     let askpass_file = askpass_file.release();
 
-    let token = NEXT_SESSION_TOKEN.fetch_add(1, Ordering::Relaxed);
     let sess = Arc::new(Sess {
         token,
         writer: Mutex::new(writer),
