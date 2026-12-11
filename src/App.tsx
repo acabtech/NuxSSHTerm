@@ -493,17 +493,25 @@ export default function App() {
   }, [vaultChecking, vaultStatus.initialized, vaultStatus.unlocked]);
 
   // When the vault is unlocked, hydrate connection passwords from it.
+  // A `cancelled` guard (same pattern as CommanderView's SFTP open) keeps a
+  // still-pending hydration from re-applying secrets after the vault locks.
   useEffect(() => {
     if (!vaultStatus.unlocked) return;
+    let cancelled = false;
     (async () => {
       try {
         const map = await vaultGetPasswords();
+        if (cancelled) return;
         setTree((t) => applyPasswords(t, map));
         notify("Vault unlocked — passwords loaded");
       } catch (e) {
+        if (cancelled) return;
         notify(`Failed to load vault passwords: ${String(e)}`, "error");
       }
     })();
+    return () => {
+      cancelled = true;
+    };
   }, [vaultStatus.unlocked, vaultGetPasswords, setTree, notify]);
 
   // When the vault is locked, drop every password from the in-memory tree.

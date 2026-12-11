@@ -199,7 +199,7 @@ export function TerminalView({ tab, active, term: termSettings }: { tab: Tab; ac
     } catch {
       /* ignore */
     }
-  }, [termSettings.fontSize, termSettings.cursorBlink, termSettings.cursorStyle, termSettings.scrollback, tab.id, fitGuarded]);
+  }, [termSettings.fontSize, termSettings.fontFamily, termSettings.cursorBlink, termSettings.cursorStyle, termSettings.scrollback, tab.id, fitGuarded]);
 
   // terminal bell (visual + optional sound)
   useEffect(() => {
