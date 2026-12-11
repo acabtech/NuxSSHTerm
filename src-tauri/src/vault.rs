@@ -145,10 +145,14 @@ fn encrypt_with_key(
     rand::thread_rng().fill_bytes(&mut nonce);
 
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| e.to_string())?;
-    let plaintext = serde_json::to_vec(blob).map_err(|e| e.to_string())?;
-    let ct = cipher
+    let mut plaintext = serde_json::to_vec(blob).map_err(|e| e.to_string())?;
+    let encrypted = cipher
         .encrypt(Nonce::from_slice(&nonce), plaintext.as_ref())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string());
+    // The serialized blob contains every stored session password; wipe the
+    // buffer once the ciphertext exists (issue #83), on the failure path too.
+    plaintext.zeroize();
+    let ct = encrypted?;
 
     let mut out = Vec::with_capacity(MAGIC.len() + SALT_LEN + NONCE_LEN + ct.len());
     out.extend_from_slice(MAGIC);
@@ -175,10 +179,14 @@ fn parse_vault(data: &[u8]) -> Result<VaultParts<'_>, String> {
 fn decrypt_with_key(data: &[u8], key: &[u8; KEY_LEN]) -> Result<VaultBlob, String> {
     let (_, nonce, ct) = parse_vault(data)?;
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| e.to_string())?;
-    let pt = cipher
+    let mut pt = cipher
         .decrypt(Nonce::from_slice(nonce), ct)
         .map_err(|_| "wrong master password or corrupted vault".to_string())?;
-    serde_json::from_slice(&pt).map_err(|e| e.to_string())
+    let blob = serde_json::from_slice(&pt);
+    // The plaintext JSON holds every stored session password; wipe the buffer
+    // on both paths instead of dropping it un-zeroized (issue #83).
+    pt.zeroize();
+    blob.map_err(|e| e.to_string())
 }
 
 /// Decrypt an on-disk layout back into the blob, the derived key, and its salt.
@@ -500,9 +508,16 @@ pub fn vault_auto_unlock_enable(
     let (_, mut vault_key, _) = decrypt(&data, master.as_bytes())?;
 
     let mut kek = kek_from_api_key(&key);
-    let sealed = seal_with_key(&kek, &vault_key);
+    // Zeroize the vault key on the failure path too (issue #82): an early
+    // return used to skip `vault_key.zeroize()` below.
+    let (nonce, wrapped) = match seal_with_key(&kek, &vault_key) {
+        Ok(sealed) => sealed,
+        Err(e) => {
+            vault_key.zeroize();
+            return Err(e);
+        }
+    };
     kek.zeroize();
-    let (nonce, wrapped) = sealed?;
     vault_key.zeroize();
     write_auto_config(&AutoUnlockConfig {
         version: 1,

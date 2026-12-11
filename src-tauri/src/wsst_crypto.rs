@@ -27,6 +27,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use cbc::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
 use pbkdf2::pbkdf2_hmac;
 use sha1::Sha1;
+use zeroize::Zeroize;
 
 /// Default passphrase WinSSHTerm uses to protect the key file before a custom
 /// master password is set. When a master password *is* set, the effective
@@ -61,6 +62,8 @@ fn derive(password: &[u8], salt: &[u8]) -> ([u8; KEY_LEN], [u8; IV_LEN]) {
     let mut iv = [0u8; IV_LEN];
     key.copy_from_slice(&stream[..KEY_LEN]);
     iv.copy_from_slice(&stream[KEY_LEN..]);
+    // The raw PBKDF2 stream is the same key material as `key`/`iv`.
+    stream.zeroize();
     (key, iv)
 }
 
@@ -89,12 +92,18 @@ fn decrypt_with_password(cipher_b64: &str, passphrase: &str) -> Result<String, S
 
     let mut password = passphrase.as_bytes().to_vec();
     password.extend_from_slice(&PEPPER);
-    let (key, iv) = derive(&password, &MP_SALT);
+    let (mut key, mut iv) = derive(&password, &MP_SALT);
+    password.zeroize();
 
-    let plain = aes_decrypt(&ciphertext, &key, &iv)?;
-    let text = String::from_utf8(plain)
+    let decrypted = aes_decrypt(&ciphertext, &key, &iv);
+    key.zeroize();
+    iv.zeroize();
+    let plain = decrypted?;
+    let mut text = String::from_utf8(plain)
         .map_err(|_| "decrypted WinSSHTerm value is not valid UTF-8".to_string())?;
-    strip_pepper(&text)
+    let value = strip_pepper(&text);
+    text.zeroize();
+    value
 }
 
 /// Decrypt a connection password with the key-file `PasswordKey`/`SaltKey`.
@@ -106,11 +115,16 @@ pub fn decrypt_value(
     let ciphertext = B64
         .decode(cipher_b64.as_bytes())
         .map_err(|e| format!("invalid WinSSHTerm ciphertext: {e}"))?;
-    let (key, iv) = derive(password_key, salt_key);
-    let plain = aes_decrypt(&ciphertext, &key, &iv)?;
-    let text = String::from_utf8(plain)
+    let (mut key, mut iv) = derive(password_key, salt_key);
+    let decrypted = aes_decrypt(&ciphertext, &key, &iv);
+    key.zeroize();
+    iv.zeroize();
+    let plain = decrypted?;
+    let mut text = String::from_utf8(plain)
         .map_err(|_| "decrypted WinSSHTerm value is not valid UTF-8".to_string())?;
-    strip_pepper(&text)
+    let value = strip_pepper(&text);
+    text.zeroize();
+    value
 }
 
 /// Build the passphrase used to unlock the WinSSHTerm `key` file.
@@ -141,14 +155,18 @@ pub fn decrypt_key_file(
         ));
     }
 
-    let passphrase = key_file_passphrase(master_password);
+    let mut passphrase = key_file_passphrase(master_password);
     let cipher_b64 = B64.encode(&key_file[1..]);
-    let inner_b64 = decrypt_with_password(&cipher_b64, &passphrase)?;
+    let unlocked = decrypt_with_password(&cipher_b64, &passphrase);
+    passphrase.zeroize();
+    let mut inner_b64 = unlocked?;
 
-    let interleaved = B64
-        .decode(inner_b64.as_bytes())
-        .map_err(|e| format!("WinSSHTerm key file payload is not valid base64: {e}"))?;
+    let decoded = B64.decode(inner_b64.as_bytes());
+    inner_b64.zeroize();
+    let mut interleaved =
+        decoded.map_err(|e| format!("WinSSHTerm key file payload is not valid base64: {e}"))?;
     if interleaved.len() != 64 {
+        interleaved.zeroize();
         return Err(format!(
             "WinSSHTerm key file payload has {} bytes, expected 64",
             interleaved.len()
@@ -157,6 +175,7 @@ pub fn decrypt_key_file(
 
     let password_key: Vec<u8> = (0..32).map(|i| !interleaved[2 * i]).collect();
     let salt_key: Vec<u8> = (0..32).map(|i| !interleaved[2 * i + 1]).collect();
+    interleaved.zeroize();
     Ok((password_key, salt_key))
 }
 
