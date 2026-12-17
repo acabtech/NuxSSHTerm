@@ -23,7 +23,7 @@ jobs:
     # the local disk instead of re-downloading them from the registry.
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 20
       - run: npm ci
