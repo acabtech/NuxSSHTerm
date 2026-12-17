@@ -859,7 +859,7 @@ export default function App() {
               "Project documentation is available in the repository:\n\n" +
               "• docs/ARCHITECTURE.md — system architecture and roadmap\n" +
               "• docs/UI-SPEC.md — UI behavior and historical parity notes\n" +
-              "• plans/DESIGN.md + plans/modernization-plan.md — v0.5.0 design/IA\n\n" +
+              "• docs/README.md — documentation index\n\n" +
               "Open the project folder or config/docs location in your editor to view them.",
           }),
         onAbout: () =>
