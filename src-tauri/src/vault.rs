@@ -329,12 +329,45 @@ fn disable_auto_unlock_settings() -> Result<(), String> {
 }
 
 fn expand_path(path: &str) -> PathBuf {
-    if (path == "~" || path.starts_with("~/"))
-        && let Some(home) = dirs::home_dir()
-    {
-        return home.join(path.trim_start_matches("~/"));
+    if let Some(home) = dirs::home_dir() {
+        // A bare "~" is the home directory itself; trim_start_matches("~/")
+        // below would strip nothing and join a literal "~" child (#90).
+        if path == "~" {
+            return home;
+        }
+        if let Some(rest) = path.strip_prefix("~/") {
+            return home.join(rest);
+        }
     }
     PathBuf::from(path)
+}
+
+#[cfg(test)]
+mod expand_path_tests {
+    use super::*;
+
+    #[test]
+    fn expand_path_bare_tilde_is_home() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(expand_path("~"), home);
+    }
+
+    #[test]
+    fn expand_path_tilde_slash_is_home() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(expand_path("~/"), home);
+    }
+
+    #[test]
+    fn expand_path_tilde_prefixed_joins_home() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(expand_path("~/key.txt"), home.join("key.txt"));
+    }
+
+    #[test]
+    fn expand_path_plain_path_untouched() {
+        assert_eq!(expand_path("/etc/passwd"), PathBuf::from("/etc/passwd"));
+    }
 }
 
 /// Read the API key plaintext from the configured local-only source.
