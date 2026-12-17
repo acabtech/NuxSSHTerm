@@ -321,11 +321,11 @@ fn clear_auto_config() {
 /// Turn the opt-in setting off in `settings.json`. Shared by explicit disable,
 /// key revocation, and vault reset so no stale "enabled" flag survives.
 fn disable_auto_unlock_settings() -> Result<(), String> {
-    let mut settings = crate::store::load_settings();
-    settings.ui.vault_auto_unlock_enabled = false;
-    settings.ui.vault_auto_unlock_key_id.clear();
-    settings.ui.vault_auto_unlock_source = "none".into();
-    crate::store::save_settings(&settings)
+    crate::store::with_settings(|settings| {
+        settings.ui.vault_auto_unlock_enabled = false;
+        settings.ui.vault_auto_unlock_key_id.clear();
+        settings.ui.vault_auto_unlock_source = "none".into();
+    })
 }
 
 fn expand_path(path: &str) -> PathBuf {
