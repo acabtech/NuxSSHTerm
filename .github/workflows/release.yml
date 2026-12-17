@@ -65,7 +65,7 @@ jobs:
               libappindicator-gtk3 appmenu-gtk-module xdotool \
               nodejs npm dpkg
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # Check out the tag being released, not the default branch.
           ref: ${{ github.event.inputs.tag || github.ref }}
