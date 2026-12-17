@@ -81,7 +81,11 @@ pub enum OmarchyAction {
 #[derive(Debug)]
 pub enum ApiKeysAction {
     /// Generate a new key for `name`; prints the plaintext exactly once.
-    Create { name: String },
+    Create {
+        name: String,
+        scopes: Vec<crate::apikeys::Scope>,
+        expires: u64,
+    },
     /// Print metadata (id/name/created) for all keys — never the plaintext.
     List,
     /// Revoke the key by id.
@@ -141,6 +145,10 @@ pub fn parse(args: &[String]) -> ParseResult {
     let mut awaiting_timeout = false;
     let mut extra: Vec<String> = Vec::new();
     let mut command: Option<Vec<String>> = None;
+    let mut scopes: Vec<crate::apikeys::Scope> = Vec::new();
+    let mut expires_days: Option<u64> = None;
+    let mut awaiting_scope = false;
+    let mut awaiting_expires = false;
 
     for (i, a) in args.iter().enumerate() {
         if awaiting_session {
@@ -159,10 +167,40 @@ pub fn parse(args: &[String]) -> ParseResult {
             awaiting_timeout = false;
             continue;
         }
+        if awaiting_scope {
+            for part in a.split(',') {
+                match crate::apikeys::Scope::parse(part.trim()) {
+                    Some(s) => scopes.push(s),
+                    None => {
+                        return ParseResult::UsageError {
+                            message: format!(
+                                "unknown scope {part:?} (valid: all, vault, exec, sftp, keys)"
+                            ),
+                            json,
+                        };
+                    }
+                }
+            }
+            awaiting_scope = false;
+            continue;
+        }
+        if awaiting_expires {
+            expires_days = a.parse::<u64>().ok();
+            if expires_days.is_none() {
+                return ParseResult::UsageError {
+                    message: format!("--expires-days expects a non-negative number, got {a:?}"),
+                    json,
+                };
+            }
+            awaiting_expires = false;
+            continue;
+        }
         match a.as_str() {
             "--timeout" if sub == Some(Sub::Exec) || sub == Some(Sub::Sftp) => {
                 awaiting_timeout = true
             }
+            "--scope" if sub == Some(Sub::ApiKeys) => awaiting_scope = true,
+            "--expires-days" if sub == Some(Sub::ApiKeys) => awaiting_expires = true,
             "--" if sub == Some(Sub::Exec) || sub == Some(Sub::Sftp) => {
                 command = Some(args[i + 1..].to_vec());
                 break;
@@ -307,6 +345,18 @@ pub fn parse(args: &[String]) -> ParseResult {
             json,
         };
     }
+    if awaiting_scope {
+        return ParseResult::UsageError {
+            message: "--scope requires a value (all, vault, exec, sftp, keys)".into(),
+            json,
+        };
+    }
+    if awaiting_expires {
+        return ParseResult::UsageError {
+            message: "--expires-days requires a <days> value".into(),
+            json,
+        };
+    }
     if session.is_some() && sub.is_some() {
         return ParseResult::UsageError {
             message: "--session only applies when starting the GUI".into(),
@@ -333,10 +383,26 @@ pub fn parse(args: &[String]) -> ParseResult {
                 json,
                 command: Command::ApiKeys(ApiKeysAction::List),
             }),
-            (Some(Sub::ApiKeysCreate), Some(name)) => ParseResult::Cli(Invocation {
-                json,
-                command: Command::ApiKeys(ApiKeysAction::Create { name }),
-            }),
+            (Some(Sub::ApiKeysCreate), Some(name)) => {
+                // No --scope given → legacy full-access key.
+                let scopes = if scopes.is_empty() {
+                    vec![crate::apikeys::Scope::All]
+                } else {
+                    scopes
+                };
+                let expires = expires_days
+                    .unwrap_or(0)
+                    .saturating_mul(86_400)
+                    .saturating_add(now_epoch());
+                ParseResult::Cli(Invocation {
+                    json,
+                    command: Command::ApiKeys(ApiKeysAction::Create {
+                        name,
+                        scopes,
+                        expires,
+                    }),
+                })
+            }
             (Some(Sub::ApiKeysRevoke), Some(id)) => ParseResult::Cli(Invocation {
                 json,
                 command: Command::ApiKeys(ApiKeysAction::Revoke { id }),
@@ -511,6 +577,14 @@ pub fn print_error(json: bool, message: &str) {
     }
 }
 
+/// Current unix epoch seconds (expiry arithmetic for API keys).
+fn now_epoch() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 fn print_warning(json: bool, message: &str) {
     if json {
         eprintln!("{}", json!({ "warning": message }));
@@ -556,7 +630,11 @@ pub fn execute(inv: &Invocation) -> i32 {
         } => cmd_sftp(path, *timeout, verb, inv.json),
         Command::ApiKeys(action) => match action {
             ApiKeysAction::List => cmd_apikeys_list(inv.json),
-            ApiKeysAction::Create { name } => cmd_apikeys_create(name, inv.json),
+            ApiKeysAction::Create {
+                name,
+                scopes,
+                expires,
+            } => cmd_apikeys_create(name, scopes, *expires, inv.json),
             ApiKeysAction::Revoke { id } => cmd_apikeys_revoke(id, inv.json),
         },
         Command::Vault(action) => cmd_vault(action, inv.json),
@@ -569,7 +647,20 @@ fn cmd_apikeys_list(json: bool) -> i32 {
     if json {
         let items: Vec<_> = keys
             .iter()
-            .map(|k| json!({ "id": k.id, "name": k.name, "created": k.created }))
+            .map(|k| {
+                json!({
+                    "id": k.id,
+                    "name": k.name,
+                    "created": k.created,
+                    "scopes": if k.scopes.is_empty() {
+                        serde_json::json!(["all"])
+                    } else {
+                        serde_json::json!(k.scopes)
+                    },
+                    "expires": if k.expires == 0 { serde_json::Value::Null } else { serde_json::json!(k.expires) },
+                    "lastUsed": if k.last_used.is_empty() { serde_json::Value::Null } else { serde_json::json!(k.last_used) },
+                })
+            })
             .collect();
         println!(
             "{}",
@@ -579,13 +670,33 @@ fn cmd_apikeys_list(json: bool) -> i32 {
         println!("no API keys — create one: nuxsshterm apikeys create <name>");
     } else {
         for k in &keys {
-            println!("{}\t{}\tcreated {}", k.id, k.name, k.created);
+            let scopes = if k.scopes.is_empty() {
+                "all".to_string()
+            } else {
+                k.scopes.join(",")
+            };
+            let expires = if k.expires == 0 {
+                "never".to_string()
+            } else {
+                format!("epoch {}", k.expires)
+            };
+            let used = if k.last_used.is_empty() {
+                "never used".to_string()
+            } else {
+                format!("last used {k_last}", k_last = k.last_used)
+            };
+            println!("{}\t{}\t{}\t{}\t{}", k.id, k.name, scopes, expires, used);
         }
     }
     EXIT_OK
 }
 
-fn cmd_apikeys_create(name: &str, json: bool) -> i32 {
+fn cmd_apikeys_create(
+    name: &str,
+    scopes: &[crate::apikeys::Scope],
+    expires: u64,
+    json: bool,
+) -> i32 {
     // Key management is the trust root of the automation surface: once a key
     // exists, creating or revoking keys requires a valid key in
     // NXSSHTERM_API_KEY (the no-keys case is the documented bootstrap).
@@ -593,7 +704,7 @@ fn cmd_apikeys_create(name: &str, json: bool) -> i32 {
         print_error(json, &e);
         return EXIT_ERROR;
     }
-    let generated = match crate::apikeys::generate(name)
+    let generated = match crate::apikeys::generate_scoped(name, scopes, expires)
         .and_then(|g| store::api_key_add(g.record).map(|record| (g.plaintext, record)))
     {
         Ok(ok) => ok,
@@ -728,7 +839,11 @@ fn cmd_omarchy(action: &OmarchyAction, json: bool) -> i32 {
             } else {
                 println!(
                     "Omarchy: {}",
-                    if status.available { "detected" } else { "not detected" }
+                    if status.available {
+                        "detected"
+                    } else {
+                        "not detected"
+                    }
                 );
                 println!("menu: {}", status.menu_path);
                 println!("published favorites: {}", status.published);
@@ -808,9 +923,12 @@ export <file>     Export the session tree as WinSSHTerm XML\n        \
 --force       Overwrite an existing target file\n\
 \n\
 API KEYS (issue #25):\n    \
-apikeys create <name>  Generate a new key; the plaintext is printed once\n    \
-apikeys list           Print id/name/created metadata (no secrets)\n    \
-apikeys revoke <id>    Revoke the key with this id\n\
+apikeys create <name>  Generate a new key; the plaintext is printed once\n        \
+--scope <s>    Restrict to vault|exec|sftp|keys (comma-separated;\n        \
+                  default: all). 'all' excludes other scopes.\n        \
+--expires-days N  Key stops working after N days (default: never)\n    \
+apikeys list           Print id/name/scopes/expiry/last-use (no secrets)\n    \
+apikeys revoke <id>    Revoke the key with this id\n    \
 \n\
 AUTOMATION (issues #22/#23):\n    \
 vault status       Show opt-in auto-unlock configuration (no secrets)\n    \
@@ -843,6 +961,7 @@ nuxsshterm import /tmp/connections.xml           # preview only\n    \
 nuxsshterm import /tmp/connections.xml --yes     # replace stored tree\n    \
 nuxsshterm export /tmp/export.xml\n\
 nuxsshterm apikeys create ci-bot\n\
+nuxsshterm apikeys create deploy-bot --scope exec,sftp --expires-days 90\n\
 nuxsshterm apikeys list --json\n\
 nuxsshterm apikeys revoke 1a2b3c4d\n\
 nuxsshterm exec /servers/web1 -- uptime\n\

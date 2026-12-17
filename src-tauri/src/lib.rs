@@ -90,7 +90,7 @@ fn take_pending_session() -> Option<String> {
 /// the user exactly once — plus the stored (hash-only) record.
 #[tauri::command]
 fn api_key_create(name: String) -> Result<(String, store::ApiKeyRecord), String> {
-    let key = apikeys::generate(&name)?;
+    let key = apikeys::generate(&name)?; // GUI keys: full access, no expiry
     let record = store::api_key_add(key.record)?;
     log::info("api_key_create", &format!("created API key {}", record.id));
     Ok((key.plaintext, record))

@@ -343,8 +343,17 @@ pub struct ApiKeyRecord {
     pub key_hash: String,
     /// ISO-8601 creation timestamp.
     pub created: String,
-    /// Reserved for last-use tracking; empty until a consumer verifies it.
+    /// ISO-8601 of the most recent successful verification; empty until a
+    /// consumer uses the key.
     pub last_used: String,
+    /// Operation scopes this key may drive. Empty list means the legacy
+    /// full-access form ("all"): anything pre-dating scopes keeps working.
+    /// Values: `all`, `vault`, `exec`, `sftp`, `keys` (key management).
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// Unix epoch seconds after which the key stops verifying; 0 = never.
+    #[serde(default)]
+    pub expires: u64,
 }
 
 fn default_api_keys() -> std::collections::HashMap<String, ApiKeyRecord> {
@@ -600,6 +609,15 @@ pub fn api_key_add(record: ApiKeyRecord) -> Result<ApiKeyRecord, String> {
 /// Revoke the key with this id. True when a key was removed.
 pub fn api_key_revoke(id: &str) -> Result<bool, String> {
     with_settings(|s| s.api_keys.remove(id).is_some())
+}
+
+/// Record a successful use of the key (best-effort; never fails the call).
+pub fn api_key_touch(id: &str) {
+    let _ = with_settings(|s| {
+        if let Some(r) = s.api_keys.get_mut(id) {
+            r.last_used = now_iso();
+        }
+    });
 }
 
 /// Path key for a connection: ancestor names joined by "/" (vault scheme).

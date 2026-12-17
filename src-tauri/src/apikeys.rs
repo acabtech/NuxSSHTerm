@@ -30,6 +30,59 @@ pub struct GeneratedKey {
     pub record: ApiKeyRecord,
 }
 
+/// Scope an API key may hold. `all` is the wildcard (also the legacy default).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Scope {
+    All,
+    Vault,
+    Exec,
+    Sftp,
+    Keys,
+}
+
+impl Scope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Scope::All => "all",
+            Scope::Vault => "vault",
+            Scope::Exec => "exec",
+            Scope::Sftp => "sftp",
+            Scope::Keys => "keys",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Scope> {
+        match s {
+            "all" => Some(Scope::All),
+            "vault" => Some(Scope::Vault),
+            "exec" => Some(Scope::Exec),
+            "sftp" => Some(Scope::Sftp),
+            "keys" => Some(Scope::Keys),
+            _ => None,
+        }
+    }
+}
+
+/// True when `record` authorises `needed`. The wildcard covers everything;
+/// the legacy empty-scope form is treated as full access.
+pub fn authorizes(record: &ApiKeyRecord, needed: Scope) -> bool {
+    record.scopes.iter().any(|s| {
+        Scope::parse(s)
+            .map(|p| p == Scope::All || p == needed)
+            .unwrap_or(false)
+    })
+}
+
+/// True when the key's expiry has passed (0 = never expires).
+pub fn expired(record: &ApiKeyRecord) -> bool {
+    record.expires > 0
+        && record.expires
+            <= std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(u64::MAX)
+}
+
 /// SHA-256 hex digest of a key plaintext.
 pub fn hash_key(key: &str) -> String {
     let digest = Sha256::digest(key.as_bytes());
@@ -52,9 +105,10 @@ pub fn verify(record: &ApiKeyRecord, candidate: &str) -> bool {
     stored.ct_eq(supplied).into()
 }
 
-/// Generate a new key with the given label. The plaintext is returned once
-/// and never persisted; only its hash goes into `settings.json`.
-pub fn generate(name: &str) -> Result<GeneratedKey, String> {
+/// Generate a key with the given label, scopes, and expiry (0 = never).
+/// The plaintext is returned once and never persisted; only its hash goes
+/// into `settings.json`.
+pub fn generate_scoped(name: &str, scopes: &[Scope], expires: u64) -> Result<GeneratedKey, String> {
     let name = name.trim();
     if name.is_empty() || name.len() > 64 {
         return Err("key name must be 1–64 characters".into());
@@ -62,13 +116,24 @@ pub fn generate(name: &str) -> Result<GeneratedKey, String> {
     if crate::store::api_key_name_taken(name) {
         return Err(format!("an API key named {name:?} already exists"));
     }
+    if scopes.contains(&Scope::All) && scopes.len() > 1 {
+        return Err("scope 'all' cannot be combined with other scopes".into());
+    }
+    if scopes.is_empty() {
+        return Err("at least one scope is required".into());
+    }
     let mut bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut bytes);
     let plaintext = format!("{KEY_PREFIX}{}", base64_url(&bytes));
-    Ok(GeneratedKey {
-        record: hash_record(&plaintext, name),
-        plaintext,
-    })
+    let mut record = hash_record(&plaintext, name);
+    record.scopes = scopes.iter().map(|s| s.as_str().to_string()).collect();
+    record.expires = expires;
+    Ok(GeneratedKey { record, plaintext })
+}
+
+/// Legacy-shaped generation: full access, no expiry. Used by the GUI dialog.
+pub fn generate(name: &str) -> Result<GeneratedKey, String> {
+    generate_scoped(name, &[Scope::All], 0)
 }
 
 fn hash_record(plaintext: &str, name: &str) -> ApiKeyRecord {
@@ -80,6 +145,8 @@ fn hash_record(plaintext: &str, name: &str) -> ApiKeyRecord {
         key_hash,
         created: crate::store::now_iso(),
         last_used: String::new(),
+        scopes: Vec::new(),
+        expires: 0,
     }
 }
 
@@ -122,5 +189,50 @@ mod tests {
         let b = generate("b").unwrap();
         assert_ne!(a.plaintext, b.plaintext);
         assert_ne!(a.record.key_hash, b.record.key_hash);
+    }
+
+    #[test]
+    fn legacy_generation_is_full_access_and_never_expires() {
+        let k = generate("legacy").unwrap();
+        assert_eq!(k.record.scopes, vec!["all"]); // explicit wildcard form
+        assert_eq!(k.record.expires, 0);
+        assert!(!expired(&k.record));
+        assert!(authorizes(&k.record, Scope::Vault));
+        assert!(authorizes(&k.record, Scope::Keys));
+    }
+
+    #[test]
+    fn scopes_restrict_operations() {
+        let k = generate_scoped("sess", &[Scope::Exec, Scope::Sftp], 0).unwrap();
+        assert!(authorizes(&k.record, Scope::Exec));
+        assert!(authorizes(&k.record, Scope::Sftp));
+        assert!(!authorizes(&k.record, Scope::Vault));
+        assert!(!authorizes(&k.record, Scope::Keys));
+    }
+
+    #[test]
+    fn all_scope_is_wildcard_and_excludes_others() {
+        let k = generate_scoped("admin", &[Scope::All], 0).unwrap();
+        for s in [Scope::Vault, Scope::Exec, Scope::Sftp, Scope::Keys] {
+            assert!(authorizes(&k.record, s));
+        }
+        assert!(generate_scoped("mix", &[Scope::All, Scope::Exec], 0).is_err());
+        assert!(generate_scoped("none", &[], 0).is_err());
+    }
+
+    #[test]
+    fn expiry_is_honoured() {
+        let future = now_epoch() + 3600;
+        let k_ok = generate_scoped("soon", &[Scope::Exec], future).unwrap();
+        assert!(!expired(&k_ok.record));
+        let k_bad = generate_scoped("old", &[Scope::Exec], now_epoch() - 1).unwrap();
+        assert!(expired(&k_bad.record));
+    }
+
+    fn now_epoch() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
     }
 }

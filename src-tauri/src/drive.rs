@@ -116,17 +116,39 @@ fn configured_auto_unlock() -> bool {
 
 /* ------------------------------- API keys -------------------------------- */
 
-/// Verify an API key candidate against registered keys (constant-time).
-/// Returns the matching record so callers can act on its identity.
+/// Verify an API key candidate against registered keys (constant-time),
+/// honouring expiry, then record the use. Returns the matching record so
+/// callers can act on its identity/scopes.
 pub fn verify_api_key(candidate: &str) -> Result<crate::store::ApiKeyRecord, String> {
     let key = candidate.trim();
     if key.is_empty() {
         return Err("API key is empty".into());
     }
-    crate::store::api_keys()
+    let record = crate::store::api_keys()
         .into_iter()
         .find(|r| crate::apikeys::verify(r, key))
-        .ok_or_else(|| "API key is not registered (or was revoked)".into())
+        .ok_or_else(|| "API key is not registered (or was revoked)".to_string())?;
+    if crate::apikeys::expired(&record) {
+        return Err(format!("API key {} is expired", record.id));
+    }
+    crate::store::api_key_touch(&record.id);
+    Ok(record)
+}
+
+/// Verify the key and require that it authorises `needed` (Phase C scopes).
+pub fn verify_api_key_scoped(
+    candidate: &str,
+    needed: crate::apikeys::Scope,
+) -> Result<crate::store::ApiKeyRecord, String> {
+    let record = verify_api_key(candidate)?;
+    if !crate::apikeys::authorizes(&record, needed) {
+        return Err(format!(
+            "API key {} lacks the required scope '{}'",
+            record.id,
+            needed.as_str()
+        ));
+    }
+    Ok(record)
 }
 
 /// Read + verify the API key from `NXSSHTERM_API_KEY`. The gate for privileged
@@ -139,11 +161,22 @@ pub fn api_key_from_env() -> Result<crate::store::ApiKeyRecord, String> {
     verify_api_key(&key)
 }
 
+/// Read + verify the API key from env and require `needed` scope.
+#[allow(dead_code)] // consumed by the Phase B daemon and Phase C MCP server
+pub fn api_key_from_env_scoped(
+    needed: crate::apikeys::Scope,
+) -> Result<crate::store::ApiKeyRecord, String> {
+    let key = std::env::var(API_KEY_ENV).map_err(|_| {
+        format!("{API_KEY_ENV} is not set — an API key is required for this operation")
+    })?;
+    verify_api_key_scoped(&key, needed)
+}
+
 /// Verify the key from env, or allow bootstrapping when no keys exist at all
 /// (otherwise the first key could never be created).
 pub fn api_key_from_env_or_bootstrap() -> Result<Option<crate::store::ApiKeyRecord>, String> {
     match std::env::var(API_KEY_ENV) {
-        Ok(k) => verify_api_key(&k).map(Some),
+        Ok(k) => verify_api_key_scoped(&k, crate::apikeys::Scope::Keys).map(Some),
         Err(_) if crate::store::api_keys().is_empty() => Ok(None),
         Err(_) => Err(format!(
             "{API_KEY_ENV} is not set — creating or revoking keys requires an existing API key once one is registered"
