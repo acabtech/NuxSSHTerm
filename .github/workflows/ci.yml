@@ -22,7 +22,7 @@ jobs:
     # The runner's own ~/.npm cache is persistent, so npm restores tarballs from
     # the local disk instead of re-downloading them from the registry.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -50,7 +50,7 @@ jobs:
       RUSTUP_TOOLCHAIN: stable
       CARGO_TARGET_DIR: /ci/cache/targets/${{ github.repository }}/${{ github.job }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Tauri v2 Linux build dependencies (webkit2gtk, gtk3, etc.), installed
       # from the local apt cache. APT must keep the downloaded .debs for the
