@@ -179,7 +179,7 @@ jobs:
           ls -l "$stage"
 
       - name: Create the GitHub release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
           name: NuxSSHTerm ${{ steps.tag.outputs.tag }}
