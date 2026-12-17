@@ -18,7 +18,7 @@
 //! created 0600 in the config dir.
 
 use crate::drive;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -86,10 +86,13 @@ pub fn serve(socket_path: &std::path::Path) -> Result<(), String> {
     }
     // Remove a stale socket from a previous unclean shutdown.
     let _ = std::fs::remove_file(socket_path);
-    let listener =
-        UnixListener::bind(socket_path).map_err(|e| format!("cannot bind {}: {e}", socket_path.display()))?;
+    let listener = UnixListener::bind(socket_path)
+        .map_err(|e| format!("cannot bind {}: {e}", socket_path.display()))?;
     // Only the invoking user may talk to the control plane.
-    let _ = std::fs::set_permissions(socket_path, std::os::unix::fs::PermissionsExt::from_mode(0o600));
+    let _ = std::fs::set_permissions(
+        socket_path,
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    );
 
     let inner = Arc::new(DaemonInner {
         vault: Mutex::new(None),
@@ -142,7 +145,11 @@ fn handle_line(line: &str, inner: &Arc<DaemonInner>) -> String {
     let Ok(req) = req else {
         return json_response(
             Value::Null,
-            Err(json_error(-32700, "parse error", "request is not valid JSON".into())),
+            Err(json_error(
+                -32700,
+                "parse error",
+                "request is not valid JSON".into(),
+            )),
         );
     };
     let id = req.get("id").cloned().unwrap_or(Value::Null);
@@ -198,8 +205,8 @@ fn dispatch(method: &str, params: &Value, inner: &Arc<DaemonInner>) -> Result<Va
         }
         "vault.unlock" => {
             record(crate::apikeys::Scope::Vault)?;
-            let handle = crate::vault::headless_unlock()
-                .map_err(|e| json_error(-32000, &e, Value::Null))?;
+            let handle =
+                crate::vault::headless_unlock().map_err(|e| json_error(-32000, &e, Value::Null))?;
             let id = handle.id().to_string();
             *inner.vault.lock().unwrap() = Some(handle);
             inner.emit("vault.unlock", format!("key {id}"));
@@ -385,7 +392,11 @@ fn session_open(inner: &Arc<DaemonInner>, path: &str) -> Result<Value, Value> {
 
     let target = format!(
         "{}@{}:{}",
-        if node.username.is_empty() { "?" } else { &node.username },
+        if node.username.is_empty() {
+            "?"
+        } else {
+            &node.username
+        },
         node.hostname,
         node.port_or(22)
     );
@@ -415,20 +426,21 @@ fn session_exec(
     command: &str,
     timeout_secs: u64,
 ) -> Result<Value, Value> {
-    let sess = {
-        let map = inner.sessions.lock().unwrap();
-        Arc::clone(
-            map.get(id)
-                .ok_or_else(|| json_error(-32000, &format!("unknown session id {id}"), Value::Null))?,
-        )
-    };
+    let sess =
+        {
+            let map = inner.sessions.lock().unwrap();
+            Arc::clone(map.get(id).ok_or_else(|| {
+                json_error(-32000, &format!("unknown session id {id}"), Value::Null)
+            })?)
+        };
     if sess.dead.load(Ordering::Acquire) {
         return Err(json_error(-32000, "session is dead", Value::Null));
     }
     let marker = format!("NX_DONE_{}", SESSION_SEQ.fetch_add(1, Ordering::Relaxed));
     {
         let mut stdin = sess.stdin.lock().unwrap();
-        writeln!(stdin, "{command}").map_err(|e| json_error(-32000, &e.to_string(), Value::Null))?;
+        writeln!(stdin, "{command}")
+            .map_err(|e| json_error(-32000, &e.to_string(), Value::Null))?;
         writeln!(stdin, "echo {marker}_$?")
             .map_err(|e| json_error(-32000, &e.to_string(), Value::Null))?;
         stdin
@@ -442,17 +454,9 @@ fn session_exec(
     let mut out = sess.out.lock().unwrap();
     let start = out.len();
     loop {
-        let marker_line = out
-            .iter()
-            .skip(start)
-            .position(|l| l.starts_with(&marker));
+        let marker_line = out.iter().skip(start).position(|l| l.starts_with(&marker));
         if let Some(pos) = marker_line {
-            let stdout: Vec<String> = out
-                .iter()
-                .skip(start)
-                .take(pos)
-                .cloned()
-                .collect();
+            let stdout: Vec<String> = out.iter().skip(start).take(pos).cloned().collect();
             let marker_text = &out[start + pos];
             let exit = marker_text
                 .rsplit('_')
@@ -477,7 +481,11 @@ fn session_exec(
         let Some(wait) = remaining else {
             out.drain(..start);
             drop(out);
-            return Err(json_error(-32000, "timed out waiting for command completion", Value::Null));
+            return Err(json_error(
+                -32000,
+                "timed out waiting for command completion",
+                Value::Null,
+            ));
         };
         let (guard, _) = sess
             .progress
@@ -487,20 +495,24 @@ fn session_exec(
         if sess.dead.load(Ordering::Acquire) {
             out.drain(..start);
             drop(out);
-            return Err(json_error(-32000, "session died while command was running", Value::Null));
+            return Err(json_error(
+                -32000,
+                "session died while command was running",
+                Value::Null,
+            ));
         }
     }
 }
 
 /// Drain buffered output since the last read (non-blocking).
 fn session_read(inner: &Arc<DaemonInner>, id: &str) -> Result<Value, Value> {
-    let sess = {
-        let map = inner.sessions.lock().unwrap();
-        Arc::clone(
-            map.get(id)
-                .ok_or_else(|| json_error(-32000, &format!("unknown session id {id}"), Value::Null))?,
-        )
-    };
+    let sess =
+        {
+            let map = inner.sessions.lock().unwrap();
+            Arc::clone(map.get(id).ok_or_else(|| {
+                json_error(-32000, &format!("unknown session id {id}"), Value::Null)
+            })?)
+        };
     let mut out = sess.out.lock().unwrap();
     let stdout: Vec<String> = out.drain(..).collect();
     drop(out);
@@ -564,12 +576,15 @@ mod tests {
 
     #[test]
     fn parse_and_shape_errors() {
-        let resp = handle_line("not json", &Arc::new(DaemonInner {
-            vault: Mutex::new(None),
-            sessions: Mutex::new(HashMap::new()),
-            events: Mutex::new(VecDeque::new()),
-            seq: AtomicU64::new(1),
-        }));
+        let resp = handle_line(
+            "not json",
+            &Arc::new(DaemonInner {
+                vault: Mutex::new(None),
+                sessions: Mutex::new(HashMap::new()),
+                events: Mutex::new(VecDeque::new()),
+                seq: AtomicU64::new(1),
+            }),
+        );
         let v: Value = serde_json::from_str(&resp).unwrap();
         assert_eq!(v["error"]["code"], -32700);
 

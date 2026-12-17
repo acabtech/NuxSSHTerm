@@ -62,6 +62,8 @@ pub enum Command {
     Serve {
         socket: Option<String>,
     },
+    /// Run the MCP server on stdio (Phase C agent surface).
+    Mcp,
     Help,
     Version,
 }
@@ -119,6 +121,7 @@ enum Sub {
     Exec,
     Sftp,
     Serve,
+    Mcp,
     ApiKeys,
     ApiKeysCreate,
     ApiKeysList,
@@ -220,6 +223,7 @@ pub fn parse(args: &[String]) -> ParseResult {
             "exec" if sub.is_none() => sub = Some(Sub::Exec),
             "sftp" if sub.is_none() => sub = Some(Sub::Sftp),
             "serve" if sub.is_none() => sub = Some(Sub::Serve),
+            "mcp" if sub.is_none() => sub = Some(Sub::Mcp),
             "--socket" if sub == Some(Sub::Serve) => {
                 // Same awaiting-value pattern as --timeout, reused below.
                 awaiting_timeout = false;
@@ -597,6 +601,18 @@ pub fn parse(args: &[String]) -> ParseResult {
             json,
             command: Command::Serve { socket },
         }),
+        Some(Sub::Mcp) => {
+            if !socket.is_none() {
+                return ParseResult::UsageError {
+                    message: "--socket only applies to serve".into(),
+                    json,
+                };
+            }
+            ParseResult::Cli(Invocation {
+                json,
+                command: Command::Mcp,
+            })
+        }
         _ => unreachable!("sub-verbs handled by their parent arms"),
     }
 }
@@ -663,6 +679,13 @@ pub fn execute(inv: &Invocation) -> i32 {
             verb,
         } => cmd_sftp(path, *timeout, verb, inv.json),
         Command::Serve { socket } => cmd_serve(socket.as_deref()),
+        Command::Mcp => match crate::mcp::run() {
+            Ok(()) => EXIT_OK,
+            Err(e) => {
+                print_error(false, &e);
+                EXIT_ERROR
+            }
+        },
         Command::ApiKeys(action) => match action {
             ApiKeysAction::List => cmd_apikeys_list(inv.json),
             ApiKeysAction::Create {
@@ -950,6 +973,7 @@ status            Show store presence and session counts\n    \
 paths             Print configuration/data file paths\n    \
 serve             Start the control-plane daemon (Unix-socket JSON-RPC)\n        \
 --socket <p>  Socket path (default: <config>/daemon.sock)\n    \
+mcp               Serve the Model Context Protocol tools on stdio\n    \
 exec <path>       Run one command on a session headlessly (agent surface)\n        \
 --timeout N   Kill the remote run after N seconds (default 120)\n    \
 sftp <path>    One-shot sftp operation (agent surface)\n    \

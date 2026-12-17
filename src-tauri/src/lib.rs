@@ -9,6 +9,7 @@ mod importcmd;
 mod kdbx;
 mod local_fs;
 mod log;
+mod mcp;
 mod model;
 mod omarchy;
 mod pty;
