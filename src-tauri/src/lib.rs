@@ -3,6 +3,7 @@
 mod agent;
 mod apikeys;
 mod cli;
+mod daemon;
 mod drive;
 mod importcmd;
 mod kdbx;

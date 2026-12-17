@@ -58,6 +58,10 @@ pub enum Command {
         timeout: Option<u64>,
         verb: crate::drive::SftpVerb,
     },
+    /// Start the control-plane daemon (Phase B agent surface).
+    Serve {
+        socket: Option<String>,
+    },
     Help,
     Version,
 }
@@ -114,6 +118,7 @@ enum Sub {
     Export,
     Exec,
     Sftp,
+    Serve,
     ApiKeys,
     ApiKeysCreate,
     ApiKeysList,
@@ -149,6 +154,8 @@ pub fn parse(args: &[String]) -> ParseResult {
     let mut expires_days: Option<u64> = None;
     let mut awaiting_scope = false;
     let mut awaiting_expires = false;
+    let mut socket: Option<String> = None;
+    let mut socket_next = false;
 
     for (i, a) in args.iter().enumerate() {
         if awaiting_session {
@@ -165,6 +172,11 @@ pub fn parse(args: &[String]) -> ParseResult {
                 };
             }
             awaiting_timeout = false;
+            continue;
+        }
+        if socket_next {
+            socket = Some(a.to_string());
+            socket_next = false;
             continue;
         }
         if awaiting_scope {
@@ -207,6 +219,12 @@ pub fn parse(args: &[String]) -> ParseResult {
             }
             "exec" if sub.is_none() => sub = Some(Sub::Exec),
             "sftp" if sub.is_none() => sub = Some(Sub::Sftp),
+            "serve" if sub.is_none() => sub = Some(Sub::Serve),
+            "--socket" if sub == Some(Sub::Serve) => {
+                // Same awaiting-value pattern as --timeout, reused below.
+                awaiting_timeout = false;
+                socket_next = true;
+            }
             "--json" => json = true,
             "--session" if sub.is_none() => awaiting_session = true,
             "--session" => {
@@ -354,6 +372,18 @@ pub fn parse(args: &[String]) -> ParseResult {
     if awaiting_expires {
         return ParseResult::UsageError {
             message: "--expires-days requires a <days> value".into(),
+            json,
+        };
+    }
+    if socket_next {
+        return ParseResult::UsageError {
+            message: "--socket requires a <path> value".into(),
+            json,
+        };
+    }
+    if socket.is_some() && sub != Some(Sub::Serve) {
+        return ParseResult::UsageError {
+            message: "--socket only applies to serve".into(),
             json,
         };
     }
@@ -563,6 +593,10 @@ pub fn parse(args: &[String]) -> ParseResult {
             }
         }
         // Sub-verbs are matched inside their parent arms above.
+        Some(Sub::Serve) => ParseResult::Cli(Invocation {
+            json,
+            command: Command::Serve { socket },
+        }),
         _ => unreachable!("sub-verbs handled by their parent arms"),
     }
 }
@@ -628,6 +662,7 @@ pub fn execute(inv: &Invocation) -> i32 {
             timeout,
             verb,
         } => cmd_sftp(path, *timeout, verb, inv.json),
+        Command::Serve { socket } => cmd_serve(socket.as_deref()),
         Command::ApiKeys(action) => match action {
             ApiKeysAction::List => cmd_apikeys_list(inv.json),
             ApiKeysAction::Create {
@@ -913,6 +948,8 @@ COMMANDS:\n    \
 list              Print the session tree flattened to stable tree paths\n    \
 status            Show store presence and session counts\n    \
 paths             Print configuration/data file paths\n    \
+serve             Start the control-plane daemon (Unix-socket JSON-RPC)\n        \
+--socket <p>  Socket path (default: <config>/daemon.sock)\n    \
 exec <path>       Run one command on a session headlessly (agent surface)\n        \
 --timeout N   Kill the remote run after N seconds (default 120)\n    \
 sftp <path>    One-shot sftp operation (agent surface)\n    \
@@ -1001,6 +1038,21 @@ fn cmd_exec(path: &str, timeout: Option<u64>, command: &[String], json: bool) ->
         }
         Err(e) => {
             print_error(json, &e);
+            EXIT_ERROR
+        }
+    }
+}
+
+/// One-shot sftp operation (Phase A agent surface).
+/// Control-plane daemon (Phase B agent surface). Blocks until killed.
+fn cmd_serve(socket: Option<&str>) -> i32 {
+    let path: std::path::PathBuf = socket
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(crate::daemon::default_socket_path);
+    match crate::daemon::serve(&path) {
+        Ok(()) => EXIT_OK,
+        Err(e) => {
+            print_error(false, &e);
             EXIT_ERROR
         }
     }
