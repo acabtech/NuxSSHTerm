@@ -131,14 +131,91 @@ nuxsshterm vault unlock    # prove the configured key unwraps the vault
 printed except the key id. Sessions opened in the same process can then use
 vault-stored passwords; the unlocked key is zeroized on exit.
 
-## What an agent cannot (yet) do
+## Key scopes, expiry, last use (Phase C)
 
-The phases below are tracked as the agent-driveability roadmap:
+`apikeys create` accepts scope and expiry options; a key that lacks a scope
+cannot drive the matching operation:
 
-- **Phase B — control plane:** `nuxsshterm serve`, a Unix-socket JSON-RPC
-  daemon holding a persistent unlocked vault, managing long-lived piped SSH
-  sessions (`session.open/write/read/close`), and exposing an event feed —
-  API keys as the bearer credential on the wire.
-- **Phase C — agent-native:** an MCP server (`nuxsshterm mcp`) exposing the
-  same operations as LLM-agent tools, plus API-key scopes, expiry, and
-  last-use tracking.
+| Scope | Grants |
+|---|---|
+| `all` | everything (wildcard; cannot be combined) |
+| `vault` | vault status/unlock (and password retrieval through it) |
+| `exec` | `exec`, daemon `session.*` |
+| `sftp` | sftp verbs, `sftp_*` MCP tools |
+| `keys` | `apikeys create`/`revoke` (key management) |
+
+```
+nuxsshterm apikeys create deploy-bot --scope exec,sftp --expires-days 90
+nuxsshterm apikeys list --json
+```
+
+- `--expires-days N` sets a unix-epoch expiry; expired keys fail verification
+  with a clear error (`API key <id> is expired`).
+- Every successful verification records `lastUsed` (visible in
+  `apikeys list --json`), so unused/compromised keys are auditable.
+- Keys created before scopes existed (or via the GUI) are full-access.
+
+## Phase B — the control-plane daemon
+
+```
+nuxsshterm serve [--socket <path>]     # default: <config>/daemon.sock
+```
+
+Newline-delimited JSON-RPC 2.0 over a Unix socket. The socket file is
+created `0600`; a stale socket from a previous run is removed at startup.
+The daemon refuses to start when no API key is registered.
+
+**Auth:** every method except `ping` requires `params.token` — an API key
+verified per request (constant-time), with scope enforcement and last-use
+recording. Auth failures return `-32000` with the reason.
+
+| Method | Scope | Params → Result |
+|---|---|---|
+| `ping` | — | → `{version, vaultUnlocked, sessions}` |
+| `vault.status` | `vault` | → `{configured, configuredKeyId, keyRegistered, unlockedInDaemon}` |
+| `vault.unlock` | `vault` | → `{unlocked: true, keyId}` — key stays in daemon memory |
+| `vault.lock` | `vault` | → drops + zeroizes the key; emits an event |
+| `session.open` | `exec` | `{path}` → `{id, target}` — spawns a piped non-TTY ssh shell |
+| `session.exec` | `exec` | `{id, command, timeout}` → `{exit, stdout[], stderr[]}` |
+| `session.read` | `exec` | `{id}` → drains buffered output since last read |
+| `session.close` | `exec` | `{id}` → `{closed}` |
+| `sessions.list` | `exec` | → `[{id, target, alive}]` |
+| `events.list` | `all` | `{since}` → ring-buffered `[{seq, ts, kind, detail}]` |
+
+`session.exec` sends the command followed by a completion marker carrying the
+exit status, so the agent gets a deterministic result instead of guessing
+prompt boundaries. Unknown ids/timeouts/dead sessions are explicit errors.
+
+Example:
+
+```python
+import socket, json
+s = socket.socket(socket.AF_UNIX); s.connect("/home/u/.config/nuxsshterm/daemon.sock")
+def rpc(m, p): s.send((json.dumps({"jsonrpc":"2.0","id":1,"method":m,"params":p})+"\n").encode()); return json.loads(s.makefile().readline())
+rpc("vault.unlock", {"token": KEY})
+sess = rpc("session.open", {"token": KEY, "path": "/servers/web1"})
+out  = rpc("session.exec", {"token": KEY, "id": sess["result"]["id"], "command": "systemctl is-active nginx"})
+```
+
+## Phase C — the MCP server
+
+```
+nuxsshterm mcp
+```
+
+Runs the Model Context Protocol on stdio (`initialize`, `tools/list`,
+`tools/call`; protocol version `2025-06-18`). Register it in any MCP client,
+e.g. Claude Desktop:
+
+```json
+{"mcpServers": {"nuxsshterm": {"command": "nuxsshterm", "args": ["mcp"]}}}
+```
+
+Tools (each with a JSON-schema `inputSchema`): `list_sessions`, `get_paths`,
+`session_exec`, `sftp_ls`, `sftp_get`, `sftp_put`, `sftp_rm`, `sftp_mkdir`,
+`sftp_rmdir`, `sftp_mv`, `vault_status`, `vault_unlock`. Results come back as
+pretty-JSON text blocks with `isError` set on failures.
+
+Auth: stdio implies same-user trust, so tools work without a key; when
+`NXSSHTERM_API_KEY` is set in the server's environment it must verify and
+carry the matching scope — a revoked or expired key disables the surface.

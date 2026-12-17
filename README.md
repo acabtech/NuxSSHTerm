@@ -114,8 +114,15 @@ nuxsshterm import connections.xml --yes          # commit: replaces the stored s
 nuxsshterm export out.xml                        # export WinSSHTerm XML (passwords stripped)
 nuxsshterm export out.xml --force                # overwrite an existing target
 nuxsshterm apikeys create automation             # mint a bearer key (plaintext shown once)
+nuxsshterm apikeys create deploy --scope exec,sftp --expires-days 90
 nuxsshterm apikeys list                          # key metadata only, never secrets
 nuxsshterm apikeys revoke <id>                   # revoke a key and its wrapped vault copy
+nuxsshterm exec "servers/web1" -- uptime         # run one command headlessly
+nuxsshterm exec "servers/web1" --json -- df -h   # structured output capture
+nuxsshterm sftp "servers/web1" ls /var/www       # one-shot sftp operations
+nuxsshterm sftp "servers/web1" get /var/log/app.log .
+nuxsshterm serve                                 # Unix-socket JSON-RPC daemon (persistent vault + sessions)
+nuxsshterm mcp                                   # MCP server for LLM agents (12 tools)
 nuxsshterm vault status                          # opt-in auto-unlock configuration
 nuxsshterm vault unlock                          # verify the configured key in memory
 nuxsshterm omarchy status                        # Omarchy detection / published count
@@ -138,7 +145,11 @@ Conventions (applies as the surface grows):
 - Sessions are addressed by their `/`-joined tree path (same key scheme the
   vault and settings use).
 
-Terminal sessions, SFTP, and the agent manager require the GUI.
+Terminal sessions, SFTP, and the agent manager require the GUI; scripts,
+cron jobs, and LLM agents drive everything else headlessly. See
+[`docs/AGENT-API.md`](docs/AGENT-API.md) for the full automation contract —
+API keys and scopes, the `exec`/`sftp` verbs, the `serve` JSON-RPC daemon,
+and the `mcp` tool server.
 
 ### Vault
 
