@@ -469,12 +469,52 @@ pub fn auto_unlock_status() -> AutoUnlockStatus {
 /// decrypt the blob, then drops all key material. Nothing is persisted/printed
 /// except the key id by the CLI caller.
 pub fn auto_unlock_headless() -> Result<String, String> {
-    let (mut vault_key, id) = auto_unlock_key()?;
+    let handle = headless_unlock()?;
+    // Prove the whole blob decrypts before reporting success.
     let data = std::fs::read(vault_path()).map_err(|e| e.to_string())?;
-    let result = decrypt_with_key(&data, &vault_key);
-    vault_key.zeroize();
-    result?;
-    Ok(id)
+    handle.decrypt_blob(&data)?;
+    Ok(handle.id().to_string())
+}
+
+/// A vault key recovered headlessly from the configured auto-unlock source.
+/// Holds the raw AES key in memory; zeroized on drop. The daemon (Phase B)
+/// keeps one alive across requests; the CLI drops it per operation.
+pub struct VaultKeyHandle {
+    key: [u8; KEY_LEN],
+    id: String,
+}
+
+impl VaultKeyHandle {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Decrypt the on-disk vault blob with this key.
+    pub fn decrypt_blob(&self, data: &[u8]) -> Result<VaultBlob, String> {
+        decrypt_with_key(data, &self.key)
+    }
+
+    /// The saved password for a session path, if any (no vault error when the
+    /// session simply has none).
+    pub fn password_for(&self, path_key: &str) -> Result<Option<String>, String> {
+        let data = std::fs::read(vault_path()).map_err(|e| e.to_string())?;
+        let blob = decrypt_with_key(&data, &self.key)?;
+        Ok(blob.sessions_with_passwords.get(path_key).cloned())
+    }
+}
+
+impl Drop for VaultKeyHandle {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+/// Verify the configured auto-unlock source and recover the vault key.
+/// Fails fast when auto-unlock is not configured (the caller decides whether
+/// that is fatal for the operation at hand).
+pub fn headless_unlock() -> Result<VaultKeyHandle, String> {
+    let (key, id) = auto_unlock_key()?;
+    Ok(VaultKeyHandle { key, id })
 }
 
 /// If the revoked key was the auto-unlock key, discard the wrapped copy and

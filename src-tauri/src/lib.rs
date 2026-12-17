@@ -3,6 +3,7 @@
 mod agent;
 mod apikeys;
 mod cli;
+mod drive;
 mod importcmd;
 mod kdbx;
 mod local_fs;

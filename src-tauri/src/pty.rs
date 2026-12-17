@@ -81,7 +81,7 @@ fn size(cols: u16, rows: u16) -> PtySize {
 /// holding the password; `SSH_ASKPASS_REQUIRE=force` makes ssh use it even
 /// though the session has a controlling PTY (it would otherwise prompt on the
 /// terminal and ignore askpass).
-fn askpass_setup(id: &str, password: &str, token: u64) -> Result<(PathBuf, PathBuf), String> {
+pub(crate) fn askpass_setup(id: &str, password: &str, token: u64) -> Result<(PathBuf, PathBuf), String> {
     let dir = crate::store::config_dir();
     let helper = dir.join("pty-askpass.sh");
     if !helper.exists() {
