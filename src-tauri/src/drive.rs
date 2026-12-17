@@ -228,9 +228,39 @@ pub fn exec_remote(
         .map(str::to_string)
         .collect();
     let password = session_password(&path_key.join("/"))?;
+    let spec = spec_from_node(&node);
+    let target = format!(
+        "{}@{}:{}",
+        if node.username.is_empty() {
+            "?"
+        } else {
+            &node.username
+        },
+        node.hostname,
+        node.port_or(22)
+    );
+    exec_spec(
+        spec,
+        password,
+        command,
+        timeout_secs,
+        capture_output,
+        target,
+    )
+}
 
+/// Spec-based exec core, shared by `exec_remote` (store-driven) and the
+/// end-to-end localhost test.
+pub fn exec_spec(
+    spec: LaunchSpec,
+    password: Option<String>,
+    command: &[String],
+    timeout_secs: u64,
+    capture_output: bool,
+    target: String,
+) -> Result<ExecOutcome, String> {
     let auth = crate::store::get_ui_settings().auth;
-    let mut effective = spec_from_node(&node);
+    let mut effective = spec;
     let mut askpass_password: Option<String> = None;
     if auth.suppresses_credentials() {
         effective.private_key = String::new();
@@ -279,17 +309,6 @@ pub fn exec_remote(
         cmd.env("NX_PTY_ASKPASS_FILE", &file);
         _askpass_guard = Some(crate::pty::AskPassFile(Some(file)));
     }
-
-    let target = format!(
-        "{}@{}:{}",
-        if node.username.is_empty() {
-            "?"
-        } else {
-            &node.username
-        },
-        node.hostname,
-        node.port_or(22)
-    );
 
     if !capture_output {
         // Stream mode: hand the terminal over, return ssh's status.
@@ -620,5 +639,110 @@ mod tests {
     fn verify_api_key_rejects_empty_and_unregistered() {
         assert!(verify_api_key("").is_err());
         assert!(verify_api_key("nxk1_totally_unknown").is_err());
+    }
+
+    /// End-to-end proof of the exec core against a real sshd on localhost
+    /// (the same throwaway user the sftp driver test uses): askpass password
+    /// auth AND key auth, captured output, real exit status. Run explicitly:
+    ///   cargo test --manifest-path src-tauri/Cargo.toml -- --ignored
+    #[test]
+    #[ignore = "requires local nux-sftp-test user + sshd on localhost"]
+    fn exec_localhost_end_to_end() {
+        use std::process::Command as Cmd;
+        if !Cmd::new("id")
+            .arg("nux-sftp-test")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            eprintln!("skipping: nux-sftp-test user not present");
+            return;
+        }
+        let spec = LaunchSpec {
+            host: "localhost".into(),
+            port: 22,
+            username: "nux-sftp-test".into(),
+            ..Default::default()
+        };
+        // Askpass password path: real vault-style credential handling.
+        let o = exec_spec(
+            spec.clone(),
+            Some("NuxSftpTest!2026".into()),
+            &["echo".into(), "nx-e2e-ok".into()],
+            30,
+            true,
+            "test@localhost:22".into(),
+        )
+        .expect("password-auth exec");
+        assert!(!o.timed_out, "timed out: {:?}", o);
+        assert_eq!(o.exit, Some(0), "stderr: {}", o.stderr);
+        assert!(o.stdout.contains("nx-e2e-ok"), "stdout: {:?}", o.stdout);
+
+        // Key-auth path with BatchMode (no password available).
+        let spec_key = LaunchSpec {
+            private_key: "/home/user/.ssh/nux-sftp-test_ed25519".into(),
+            ..spec
+        };
+        let o = exec_spec(
+            spec_key,
+            None,
+            &["whoami".into()],
+            30,
+            true,
+            "test@localhost:22".into(),
+        )
+        .expect("key-auth exec");
+        assert_eq!(o.exit, Some(0), "stderr: {}", o.stderr);
+        assert!(o.stdout.contains("nux-sftp-test"), "stdout: {:?}", o.stdout);
+    }
+
+    /// Real end-to-end exec on THIS machine: sshd on :22 + the invoking
+    /// user's own key auth (BatchMode, no stored password). Skips cleanly
+    /// when self-auth isn't configured. Run with -- --ignored.
+    #[test]
+    #[ignore = "requires sshd on localhost and the invoking user's key auth"]
+    fn exec_self_localhost() {
+        let user = std::env::var("USER").unwrap_or_else(|_| "sam".into());
+        // Probe key-auth self-access first; skip cleanly when unconfigured.
+        let probe = Command::new("ssh")
+            .args([
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                "localhost",
+                "true",
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !probe {
+            eprintln!("skipping: BatchMode self-auth to localhost not available");
+            return;
+        }
+        let spec = LaunchSpec {
+            host: "localhost".into(),
+            port: 22,
+            username: user.clone(),
+            ..Default::default()
+        };
+        let o = exec_spec(
+            spec,
+            None,
+            &["echo".into(), format!("self-e2e-{user}")],
+            30,
+            true,
+            "self@localhost:22".into(),
+        )
+        .expect("self ssh exec failed — is sshd running with your key authorized?");
+        assert_eq!(o.exit, Some(0), "stderr: {}", o.stderr);
+        assert!(
+            o.stdout.contains(&format!("self-e2e-{user}")),
+            "stdout: {:?}",
+            o.stdout
+        );
+        assert!(!o.timed_out);
     }
 }
