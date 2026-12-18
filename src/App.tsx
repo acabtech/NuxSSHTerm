@@ -40,7 +40,7 @@ import {
   useLayout,
 } from "./hooks/useLayout";
 import { buildMenus } from "./lib/menuActions";
-import { getWorkspace, setWorkspace, takePendingSession } from "./api";
+import { getWorkspace, setWorkspace, takePendingSession, appVersion } from "./api";
 import { accentSoftFromHex, normalizeHexColor } from "./lib/color";
 import { emptyNode, type SessionNode, type Tab } from "./types";
 import {
@@ -90,6 +90,15 @@ export default function App() {
   const [ctx, setCtx] = useState<{ x: number; y: number; path: number[] } | null>(null);
   const [tabCtx, setTabCtx] = useState<{ x: number; y: number; id: string } | null>(null);
   const [page, setPage] = useState<"workspace" | "settings">("workspace");
+  // Real app version from the Tauri runtime — never hardcode it in UI text.
+  const [appVersionText, setAppVersionText] = useState("");
+  useEffect(() => {
+    let alive = true;
+    appVersion().then((v) => alive && setAppVersionText(v)).catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   // notify drives both the status-bar line and the toast stack.
   const notify = useCallback(
@@ -867,7 +876,7 @@ export default function App() {
             kind: "info",
             title: "About NuxSSHTerm",
             message:
-              "NuxSSHTerm — v0.5.5.\n\n" +
+              `NuxSSHTerm — v${appVersionText || "dev"}.\n\n` +
               "A native Linux reimplementation of WinSSHTerm (no Wine).\n" +
               "Sessions via system OpenSSH over a PTY; UI modelled on WinSSHTerm 2.43.x.\n" +
               "Modernized chrome: tileable panes, draggable tabs, persisted appearance settings.",
@@ -875,6 +884,7 @@ export default function App() {
       }),
     [
       selected,
+      appVersionText,
       currentTabId,
       currentTab?.kind,
       openLocalShell,

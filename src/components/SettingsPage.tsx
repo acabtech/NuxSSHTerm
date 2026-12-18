@@ -10,6 +10,7 @@ import {
   apiKeyCreate,
   apiKeyRevoke,
   apiKeysList,
+  appVersion,
   omarchyStatus,
   omarchySync,
   vaultAutoUnlockDisable,
@@ -44,6 +45,14 @@ interface Props {
 export function SettingsPage({ ui, onPatch, onPatchTerminal, onPatchTransfer, onPatchSidebar, onPatchAuth, onSave, onBack }: Props) {
   const [section, setSection] = useState<Section>("appearance");
   const [saved, setSaved] = useState(false);
+  const [version, setVersion] = useState("");
+  useEffect(() => {
+    let alive = true;
+    appVersion().then((v) => alive && setVersion(v)).catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   const save = () => {
     onSave();
@@ -429,7 +438,7 @@ export function SettingsPage({ ui, onPatch, onPatchTerminal, onPatchTransfer, on
               <div><b>F5–F9</b> Commander copy / move / mkdir / delete / properties</div>
             </div>
             <p className="note">
-              NuxSSHTerm v0.5.5 — modernized UI on the real Tauri backend: sessions via system OpenSSH over
+              NuxSSHTerm v{version || "dev"} — modernized UI on the real Tauri backend: sessions via system OpenSSH over
               a PTY, SFTP commander, encrypted vault and ssh-agent manager included.
             </p>
           </div>
