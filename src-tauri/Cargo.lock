@@ -2335,7 +2335,7 @@ dependencies = [
  "aes",
  "aes-gcm",
  "argon2",
- "base64 0.22.1",
+ "base64 0.23.1",
  "cbc",
  "dirs 6.0.0",
  "flate2",
