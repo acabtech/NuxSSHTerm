@@ -228,10 +228,53 @@ fn parse_quoted_line(l: &str) -> Option<(String, String)> {
             None => value = String::with_capacity(0),
         }
     } else {
-        value = unquote(&l[j..]);
+        value = decode_reg_typed_value(&l[j..]);
     }
 
     Some((unescape_reg_value(&l[1..ke]), value))
+}
+
+/// Decode a regedit typed value in the unquoted position:
+/// `dword:XXXXXXXX` (big-endian hex u32) is rendered as its decimal value,
+/// `hex:<len>:<hex pairs>` binary values are decoded as their latin-1-ish
+/// byte string. Anything else (e.g. already-decimal numbers) is passed
+/// through trimmed, as before.
+fn decode_reg_typed_value(raw: &str) -> String {
+    let t = raw.trim();
+    if let Some(hex) = t
+        .strip_prefix("dword:")
+        .or_else(|| t.strip_prefix("DWORD:"))
+    {
+        if hex.len() == 8
+            && hex.chars().all(|c| c.is_ascii_hexdigit())
+            && let Ok(v) = u32::from_str_radix(hex, 16)
+        {
+            return v.to_string();
+        }
+        return t.to_string();
+    }
+    if let Some(rest) = t.strip_prefix("hex:") {
+        // Format: hex:<expected-byte-count>:<hex pairs without separators>
+        let mut parts = rest.splitn(2, ':');
+        let _count = parts.next();
+        if let Some(pairs) = parts.next() {
+            let pairs = pairs.trim().replace(',', "");
+            if !pairs.is_empty() && pairs.len() % 2 == 0 && pairs.chars().all(|c| c.is_ascii_hexdigit()) {
+                let mut bytes = Vec::with_capacity(pairs.len() / 2);
+                for i in (0..pairs.len()).step_by(2) {
+                    if let Ok(b) = u8::from_str_radix(&pairs[i..i + 2], 16) {
+                        bytes.push(b);
+                    }
+                }
+                return match String::from_utf8(bytes.clone()) {
+                    Ok(s) => s,
+                    Err(_) => bytes.iter().map(|b| format!("\\x{b:02x}")).collect(),
+                };
+            }
+        }
+        return t.to_string();
+    }
+    t.to_string()
 }
 
 /// Split a `path\key` lhs into its segments.
@@ -620,5 +663,36 @@ Session\\Beleaf\\Prod%20DB\\PublicKeyFile=/home/user/.ssh/id_ed25519\n"
         assert_eq!(nodes.len(), 1);
         assert!(!nodes[0].proxy_enabled);
         assert!(has_warning(&warnings, "ProxyMethod 4"));
+    }
+
+    /// Real regedit exports encode numeric values as unquoted
+    /// `dword:XXXXXXXX`; ports and proxy settings must survive import.
+    #[test]
+    fn parses_dword_values_from_reg_export() {
+        let (nodes, _) = import_text(
+            "[HKEY_CURRENT_USER\\Software\\SimonTatham\\PuTTY\\Sessions\\nonstd]\n\"HostName\"=\"10.1.1.1\"\n\"PortNumber\"=dword:000008ae\n\"UserName\"=\"sam\"\n\"ProxyMethod\"=dword:00000002\n\"ProxyHost\"=\"proxy.local\"\n\"ProxyPort\"=dword:00000438\n",
+        );
+        assert_eq!(nodes.len(), 1);
+        let n = &nodes[0];
+        assert_eq!(n.port, "2222", "dword:000008ae must decode to 2222");
+        assert!(n.proxy_enabled);
+        assert_eq!(n.proxy_type, "SOCKS5");
+        assert_eq!(n.proxy_host, "proxy.local");
+        assert_eq!(n.proxy_port, "1080");
+    }
+
+    #[test]
+    fn dword_decode_unit_cases() {
+        assert_eq!(decode_reg_typed_value("dword:00000016"), "22");
+        assert_eq!(decode_reg_typed_value("DWORD:000008ae"), "2222");
+        assert_eq!(decode_reg_typed_value("dword:00000002"), "2");
+        // Malformed / other forms pass through untouched.
+        assert_eq!(decode_reg_typed_value("dword:xyz"), "dword:xyz");
+        assert_eq!(decode_reg_typed_value("dword:1"), "dword:1");
+        assert_eq!(decode_reg_typed_value("22"), "22");
+        assert_eq!(decode_reg_typed_value("hello"), "hello");
+        // hex: binary string values (comma-separated pairs allowed).
+        assert_eq!(decode_reg_typed_value("hex:03:61,62,63"), "abc");
+        assert_eq!(decode_reg_typed_value("hex:03:616263"), "abc");
     }
 }
