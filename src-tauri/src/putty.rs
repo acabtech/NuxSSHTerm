@@ -259,7 +259,10 @@ fn decode_reg_typed_value(raw: &str) -> String {
         let _count = parts.next();
         if let Some(pairs) = parts.next() {
             let pairs = pairs.trim().replace(',', "");
-            if !pairs.is_empty() && pairs.len() % 2 == 0 && pairs.chars().all(|c| c.is_ascii_hexdigit()) {
+            if !pairs.is_empty()
+                && pairs.len() % 2 == 0
+                && pairs.chars().all(|c| c.is_ascii_hexdigit())
+            {
                 let mut bytes = Vec::with_capacity(pairs.len() / 2);
                 for i in (0..pairs.len()).step_by(2) {
                     if let Ok(b) = u8::from_str_radix(&pairs[i..i + 2], 16) {

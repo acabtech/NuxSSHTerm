@@ -427,30 +427,32 @@ fn session_open(inner: &Arc<DaemonInner>, path: &str) -> Result<Value, Value> {
         let s = Arc::clone(&session);
         let inner_w = Arc::clone(inner);
         let watch_id = id.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(500));
-            let mut guard = match s.child.lock() {
-                Ok(g) => g,
-                Err(_) => return,
-            };
-            match guard.as_mut().map(|c| c.try_wait()) {
-                Some(Ok(Some(_status))) => {
-                    guard.take(); // reaped
-                    drop(guard);
-                    s.dead.store(true, Ordering::Release);
-                    s.progress.notify_all();
-                    inner_w.emit("session.exit", watch_id);
-                    return;
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let mut guard = match s.child.lock() {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+                match guard.as_mut().map(|c| c.try_wait()) {
+                    Some(Ok(Some(_status))) => {
+                        guard.take(); // reaped
+                        drop(guard);
+                        s.dead.store(true, Ordering::Release);
+                        s.progress.notify_all();
+                        inner_w.emit("session.exit", watch_id);
+                        return;
+                    }
+                    Some(Ok(None)) => {}
+                    Some(Err(_)) => {
+                        guard.take();
+                        drop(guard);
+                        s.dead.store(true, Ordering::Release);
+                        s.progress.notify_all();
+                        return;
+                    }
+                    None => return, // already reaped/closed
                 }
-                Some(Ok(None)) => {}
-                Some(Err(_)) => {
-                    guard.take();
-                    drop(guard);
-                    s.dead.store(true, Ordering::Release);
-                    s.progress.notify_all();
-                    return;
-                }
-                None => return, // already reaped/closed
             }
         });
     }
@@ -576,12 +578,7 @@ fn session_close(inner: &Arc<DaemonInner>, id: &str) -> Result<Value, Value> {
     sess.dead.store(true, Ordering::Release);
     // Kill and reap the ssh child (it also releases the session's
     // askpass file when the last Arc drops).
-    if let Some(mut child) = sess
-        .child
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
+    if let Some(mut child) = sess.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = child.kill();
         let _ = child.wait();
     }
