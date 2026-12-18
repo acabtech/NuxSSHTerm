@@ -1,6 +1,6 @@
 # NuxSSHTerm — Architecture
 
-This document describes the current architecture and implementation shape of NuxSSHTerm as reflected in the repository (`package.json`/`Cargo.toml` version `0.5.5`).
+This document describes the current architecture and implementation shape of NuxSSHTerm as reflected in the repository (`package.json`/`Cargo.toml` version `0.6.0`).
 
 ## Overview
 
@@ -34,6 +34,8 @@ The application aims for practical WinSSHTerm workflow parity on Linux while usi
 |  - SSH agent/key manager integration                                            |
 |  - Import pipelines (WinSSHTerm/PuTTY/KiTTY/KeePass helpers)                    |
 |  - App settings persistence                                                      |
+|  - Agent surfaces (headless CLI exec/sftp, `serve` JSON-RPC daemon,             |
+|    `mcp` tool server) on the shared drive.rs core + scoped API keys             |
 +---------------------------------------+-----------------------------------------+
                                         | spawns / reads-writes
 +---------------------------------------v-----------------------------------------+
@@ -109,7 +111,11 @@ Managed backend state includes PTY sessions, vault state, SFTP sessions, and age
 | [`agent.rs`](../src-tauri/src/agent.rs) | SSH agent discovery/adoption/spawn, key operations, socket export support |
 | [`importcmd.rs`](../src-tauri/src/importcmd.rs), [`putty.rs`](../src-tauri/src/putty.rs), [`kdbx.rs`](../src-tauri/src/kdbx.rs), [`wsst_crypto.rs`](../src-tauri/src/wsst_crypto.rs) | Import detection/parsing and conversion support for WinSSHTerm/PuTTY/KiTTY/KeePass-related inputs |
 | [`log.rs`](../src-tauri/src/log.rs) | Lightweight backend logging |
-| [`cli.rs`](../src-tauri/src/cli.rs) | Headless CLI (`list`/`status`/`paths`/`import`/`export`): argument dispatch in `run()` before the GUI starts, `--json` output, stable exit codes (0/1/2), stdout=data / stderr=diagnostics; reuses store/model/xml/importcmd without Tauri state |
+| [`cli.rs`](../src-tauri/src/cli.rs) | Headless CLI (`list`/`status`/`paths`/`import`/`export`/`exec`/`sftp`/`apikeys`/`vault`/`serve`/`mcp`): argument dispatch in `run()` before the GUI starts, `--json` output, stable exit codes (0/1/2), stdout=data / stderr=diagnostics; reuses store/model/xml/importcmd/drive without Tauri state |
+| [`apikeys.rs`](../src-tauri/src/apikeys.rs) | API key generation (plaintext shown once, SHA-256 stored), scoped verification (`all|vault|exec|sftp|keys`), expiry, last-use tracking |
+| [`drive.rs`](../src-tauri/src/drive.rs) | Shared automation core: session resolution, vault password access, headless `exec_spec`/sftp ops, API-key verification choke point used by CLI/daemon/MCP |
+| [`daemon.rs`](../src-tauri/src/daemon.rs) | Control-plane daemon (`nuxsshterm serve`): Unix-socket newline-delimited JSON-RPC 2.0, per-request bearer auth with scopes, persistent vault unlock, piped ssh sessions, event ring |
+| [`mcp.rs`](../src-tauri/src/mcp.rs) | MCP stdio server (`nuxsshterm mcp`): `initialize`/`tools/list`/`tools/call` wrapping the drive core as 12 schema'd tools |
 
 ## Data model and persistence
 
