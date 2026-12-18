@@ -51,6 +51,15 @@ struct DaemonSession {
     /// Signalled by the reader thread whenever new stdout arrives.
     progress: Arc<Condvar>,
     dead: AtomicBool,
+    /// The ssh child, kept so exits can be detected/reaped (a watcher
+    /// thread sets `dead`) and so `session.close` can kill it. `None`
+    /// once the child has been reaped.
+    child: Mutex<Option<std::process::Child>>,
+    /// SSH_ASKPASS secret file kept alive for the lifetime of the session:
+    /// ssh performs auth asynchronously, so the file must outlive
+    /// `session_open` (it is deleted when the session is dropped).
+    /// `None` when the session used key/agent auth.
+    askpass_file: Mutex<Option<crate::pty::AskPassFile>>,
 }
 
 struct DaemonInner {
@@ -346,7 +355,7 @@ fn session_open(inner: &Arc<DaemonInner>, path: &str) -> Result<Value, Value> {
     if let Some(sock) = agent_socket {
         cmd.env("SSH_AUTH_SOCK", sock);
     }
-    let mut _askpass_guard: Option<crate::pty::AskPassFile> = None;
+    let mut askpass_guard: Option<crate::pty::AskPassFile> = None;
     if let Some(pw) = askpass_password.filter(|p| !p.is_empty()) {
         let token = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
         let (helper, file) = crate::pty::askpass_setup("daemon", &pw, token)
@@ -355,7 +364,7 @@ fn session_open(inner: &Arc<DaemonInner>, path: &str) -> Result<Value, Value> {
         cmd.env("SSH_ASKPASS_REQUIRE", "force");
         cmd.env("DISPLAY", ":0");
         cmd.env("NX_PTY_ASKPASS_FILE", &file);
-        _askpass_guard = Some(crate::pty::AskPassFile(Some(file)));
+        askpass_guard = Some(crate::pty::AskPassFile(Some(file)));
     }
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -401,18 +410,51 @@ fn session_open(inner: &Arc<DaemonInner>, path: &str) -> Result<Value, Value> {
         node.port_or(22)
     );
     let id = format!("s{}", SESSION_SEQ.fetch_add(1, Ordering::Relaxed));
-    inner.sessions.lock().unwrap().insert(
-        id.clone(),
-        Arc::new(DaemonSession {
-            path_key,
-            target: target.clone(),
-            stdin: Mutex::new(stdin),
-            out,
-            err,
-            progress,
-            dead: AtomicBool::new(false),
-        }),
-    );
+    let session = Arc::new(DaemonSession {
+        path_key,
+        target: target.clone(),
+        stdin: Mutex::new(stdin),
+        out,
+        err,
+        progress,
+        dead: AtomicBool::new(false),
+        child: Mutex::new(Some(child)),
+        askpass_file: Mutex::new(askpass_guard),
+    });
+    // Watcher: reap the ssh child when it exits so no zombie accumulates,
+    // and flip `dead` so list/exec/read stop reporting it as alive.
+    {
+        let s = Arc::clone(&session);
+        let inner_w = Arc::clone(inner);
+        let watch_id = id.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let mut guard = match s.child.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            match guard.as_mut().map(|c| c.try_wait()) {
+                Some(Ok(Some(_status))) => {
+                    guard.take(); // reaped
+                    drop(guard);
+                    s.dead.store(true, Ordering::Release);
+                    s.progress.notify_all();
+                    inner_w.emit("session.exit", watch_id);
+                    return;
+                }
+                Some(Ok(None)) => {}
+                Some(Err(_)) => {
+                    guard.take();
+                    drop(guard);
+                    s.dead.store(true, Ordering::Release);
+                    s.progress.notify_all();
+                    return;
+                }
+                None => return, // already reaped/closed
+            }
+        });
+    }
+    inner.sessions.lock().unwrap().insert(id.clone(), session);
     inner.emit("session.open", format!("{id} -> {path}"));
     Ok(json!({"id": id, "target": target}))
 }
@@ -532,6 +574,27 @@ fn session_close(inner: &Arc<DaemonInner>, id: &str) -> Result<Value, Value> {
             .ok_or_else(|| json_error(-32000, &format!("unknown session id {id}"), Value::Null))?
     };
     sess.dead.store(true, Ordering::Release);
+    // Kill and reap the ssh child (it also releases the session's
+    // askpass file when the last Arc drops).
+    if let Some(mut child) = sess
+        .child
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    // Drop the askpass file explicitly (also happens on sess drop): ssh
+    // may still have been reading it until now.
+    if let Some(guard) = sess
+        .askpass_file
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        drop(guard);
+    }
     sess.progress.notify_all();
     drop(sess);
     inner.emit("session.close", id.to_string());
