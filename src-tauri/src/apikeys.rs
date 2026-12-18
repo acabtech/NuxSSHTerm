@@ -66,6 +66,11 @@ impl Scope {
 /// True when `record` authorises `needed`. The wildcard covers everything;
 /// the legacy empty-scope form is treated as full access.
 pub fn authorizes(record: &ApiKeyRecord, needed: Scope) -> bool {
+    // Legacy pre-scope records deserialize with an empty scope list, which
+    // store.rs documents as the full-access form ("all").
+    if record.scopes.is_empty() {
+        return true;
+    }
     record.scopes.iter().any(|s| {
         Scope::parse(s)
             .map(|p| p == Scope::All || p == needed)
@@ -218,6 +223,27 @@ mod tests {
         }
         assert!(generate_scoped("mix", &[Scope::All, Scope::Exec], 0).is_err());
         assert!(generate_scoped("none", &[], 0).is_err());
+    }
+
+    #[test]
+    fn legacy_empty_scope_record_has_full_access() {
+        // Records that pre-date scopes deserialize with scopes: [] —
+        // store.rs documents that as the full-access form.
+        let legacy = ApiKeyRecord {
+            id: "legacy01".into(),
+            name: "old".into(),
+            key_hash: hash_key("nxk1_x"),
+            created: "2026-01-01T00:00:00Z".into(),
+            last_used: String::new(),
+            scopes: vec![],
+            expires: 0,
+        };
+        for s in [Scope::Vault, Scope::Exec, Scope::Sftp, Scope::Keys] {
+            assert!(authorizes(&legacy, s));
+        }
+        // ...but a scoped record without the needed scope still denies.
+        let k = generate_scoped("exec-only", &[Scope::Exec], 0).unwrap();
+        assert!(!authorizes(&k.record, Scope::Vault));
     }
 
     #[test]
