@@ -302,11 +302,11 @@ export function CommanderView({ tab, active, transfer, onToast, onOpenTerminal }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focus, selectedEntry, localCwd, remoteCwd, localEntries, remoteEntries, transfer.confirmBeforeOverwrite, tab.id, run, onToast, refreshBoth]);
 
-  const makeDir = useCallback(async () => {
-    const name = window.prompt(`Create folder in ${focus === "remote" ? remoteCwd : localCwd}:`);
+  const makeDir = useCallback(async (side: Side = focus) => {
+    const name = window.prompt(`Create folder in ${side === "remote" ? remoteCwd : localCwd}:`);
     if (!name) return;
-    const path = joinPath(focus === "remote" ? (remoteCwd ?? "/") : localCwd, name);
-    if (focus === "remote") {
+    const path = joinPath(side === "remote" ? (remoteCwd ?? "/") : localCwd, name);
+    if (side === "remote") {
       const ok = await run(`Creating ${path}…`, () =>
         sftpOp(tab.id, { op: "mkdir", path }, 30),
       );
@@ -324,8 +324,7 @@ export function CommanderView({ tab, active, transfer, onToast, onOpenTerminal }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focus, remoteCwd, localCwd, tab.id, run, onToast, refreshRemote, refreshLocal]);
 
-  const deleteSelection = useCallback(async () => {
-    const side = focus;
+  const deleteSelection = useCallback(async (side: Side = focus) => {
     const entry = selectedEntry(side);
     if (!entry) {
       onToast("Select an item in the focused pane first", "error");
@@ -352,8 +351,7 @@ export function CommanderView({ tab, active, transfer, onToast, onOpenTerminal }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focus, selectedEntry, remoteCwd, localCwd, transfer.confirmBeforeDelete, tab.id, run, onToast, refreshRemote, refreshLocal]);
 
-  const showProperties = useCallback(() => {
-    const side = focus;
+  const showProperties = useCallback((side: Side = focus) => {
     const entry = selectedEntry(side);
     if (!entry) {
       onToast("Select an item in the focused pane first", "error");
@@ -519,9 +517,9 @@ export function CommanderView({ tab, active, transfer, onToast, onOpenTerminal }
           {rowsFor(side, cwd).length === 0 && <div className="cmd-empty">(empty)</div>}
         </div>
         <div className="cmd-toolbar">
-          <button className="tbtn" title="New folder (F7)" onClick={() => { setFocus(side); void makeDir(); }}>📁+</button>
-          <button className="tbtn" title="Delete (F8)" onClick={() => { setFocus(side); void deleteSelection(); }}>🗑</button>
-          <button className="tbtn" title="Properties (F9)" onClick={() => { setFocus(side); showProperties(); }}>ℹ</button>
+          <button className="tbtn" title="New folder (F7)" onClick={() => { setFocus(side); void makeDir(side); }}>📁+</button>
+          <button className="tbtn" title="Delete (F8)" onClick={() => { setFocus(side); void deleteSelection(side); }}>🗑</button>
+          <button className="tbtn" title="Properties (F9)" onClick={() => { setFocus(side); showProperties(side); }}>ℹ</button>
           {side === "remote" && (
             <span className="cmd-remote-hint">
               F5 copy · F6 move · F7 mkdir · F8 del · F9 props · Ctrl+U swap · Ctrl+R refresh
