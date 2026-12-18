@@ -343,8 +343,17 @@ pub struct ApiKeyRecord {
     pub key_hash: String,
     /// ISO-8601 creation timestamp.
     pub created: String,
-    /// Reserved for last-use tracking; empty until a consumer verifies it.
+    /// ISO-8601 of the most recent successful verification; empty until a
+    /// consumer uses the key.
     pub last_used: String,
+    /// Operation scopes this key may drive. Empty list means the legacy
+    /// full-access form ("all"): anything pre-dating scopes keeps working.
+    /// Values: `all`, `vault`, `exec`, `sftp`, `keys` (key management).
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// Unix epoch seconds after which the key stops verifying; 0 = never.
+    #[serde(default)]
+    pub expires: u64,
 }
 
 fn default_api_keys() -> std::collections::HashMap<String, ApiKeyRecord> {
@@ -511,14 +520,36 @@ pub fn get_ui_settings() -> UiSettings {
     load_settings().ui
 }
 
+/// Process-wide lock serializing `settings.json` read-modify-write cycles.
+/// Tauri runs sync commands concurrently; without this, interleaved
+/// load/mutate/save pairs clobber each other's updates (issue #92).
+static SETTINGS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_settings() -> std::sync::MutexGuard<'static, ()> {
+    // A poisoned lock is still usable: writes are atomic, so recovering the
+    // guard after a panic is safe.
+    SETTINGS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Run a read-modify-write cycle on `settings.json` while holding the lock.
+/// The closure mutates the loaded settings; the result is persisted atomically
+/// before the lock is released.
+pub fn with_settings<T>(f: impl FnOnce(&mut Settings) -> T) -> Result<T, String> {
+    let _guard = lock_settings();
+    let mut s = load_settings();
+    let out = f(&mut s);
+    save_settings(&s)?;
+    Ok(out)
+}
+
 /// Persist the modernized UI chrome settings, preserving the other settings.
 pub fn set_ui_settings(ui: &UiSettings) -> Result<(), String> {
-    let mut s = load_settings();
-    s.ui = ui.clone();
-    // Clamp sanity-sensitive values regardless of what the caller sent.
-    s.ui.sidebar.width = s.ui.sidebar.width.clamp(200, 560);
-    s.ui.sidebar.collapse_delay_ms = s.ui.sidebar.collapse_delay_ms.min(20_000);
-    save_settings(&s)
+    with_settings(|s| {
+        s.ui = ui.clone();
+        // Clamp sanity-sensitive values regardless of what the caller sent.
+        s.ui.sidebar.width = s.ui.sidebar.width.clamp(200, 560);
+        s.ui.sidebar.collapse_delay_ms = s.ui.sidebar.collapse_delay_ms.min(20_000);
+    })
 }
 
 /// Load the last saved workspace snapshot, if any (issue #15).
@@ -528,17 +559,15 @@ pub fn get_workspace() -> Option<serde_json::Value> {
 
 /// Persist the workspace snapshot (issue #15).
 pub fn set_workspace(v: serde_json::Value) -> Result<(), String> {
-    let mut s = load_settings();
-    s.workspace = Some(v);
-    save_settings(&s)
+    with_settings(|s| s.workspace = Some(v))
 }
 
 /// Persist the dedicated-agent record (empty strings clear it).
 pub fn set_agent_record(socket: &str, pid: &str) {
-    let mut s = load_settings();
-    s.agent_socket = socket.to_string();
-    s.agent_pid = pid.to_string();
-    let _ = save_settings(&s);
+    let _ = with_settings(|s| {
+        s.agent_socket = socket.to_string();
+        s.agent_pid = pid.to_string();
+    });
 }
 
 // API key management helpers (issue #25).
@@ -563,27 +592,32 @@ pub fn api_key_name_taken(name: &str) -> bool {
 
 /// Persist a new key record; returns the record (with id/hash, no plaintext).
 pub fn api_key_add(record: ApiKeyRecord) -> Result<ApiKeyRecord, String> {
-    let mut s = load_settings();
-    if s.api_keys
-        .values()
-        .any(|r| r.id == record.id || r.name == record.name)
-    {
-        return Err("API key id/name conflict".into());
-    }
-    let id = record.id.clone();
-    s.api_keys.insert(id.clone(), record.clone());
-    save_settings(&s)?;
-    Ok(record)
+    with_settings(|s| {
+        if s.api_keys
+            .values()
+            .any(|r| r.id == record.id || r.name == record.name)
+        {
+            return Err("API key id/name conflict".into());
+        }
+        let id = record.id.clone();
+        s.api_keys.insert(id, record.clone());
+        Ok(record)
+    })
+    .and_then(|r| r)
 }
 
 /// Revoke the key with this id. True when a key was removed.
 pub fn api_key_revoke(id: &str) -> Result<bool, String> {
-    let mut s = load_settings();
-    let removed = s.api_keys.remove(id).is_some();
-    if removed {
-        save_settings(&s)?;
-    }
-    Ok(removed)
+    with_settings(|s| s.api_keys.remove(id).is_some())
+}
+
+/// Record a successful use of the key (best-effort; never fails the call).
+pub fn api_key_touch(id: &str) {
+    let _ = with_settings(|s| {
+        if let Some(r) = s.api_keys.get_mut(id) {
+            r.last_used = now_iso();
+        }
+    });
 }
 
 /// Path key for a connection: ancestor names joined by "/" (vault scheme).
@@ -735,12 +769,12 @@ pub fn save_tree(nodes: &[Node]) -> Result<(), String> {
     let xml = export_xml(nodes);
     atomic_write(&connections_path(), xml.as_bytes())?;
     // Persist UI-local ForwardAgent/favorite flags and connection fields in
-    // settings.json (not the WinSSHTerm XML).
-    let mut s = load_settings();
-    s.forward_agent = collect_forward_agent(nodes);
-    s.favorites = collect_favorites(nodes);
-    s.ui_extras = collect_ui_extras(nodes);
-    let _ = save_settings(&s);
+    // settings.json (not the WinSSHTerm XML). Failures are non-fatal, as before.
+    let _ = with_settings(|s| {
+        s.forward_agent = collect_forward_agent(nodes);
+        s.favorites = collect_favorites(nodes);
+        s.ui_extras = collect_ui_extras(nodes);
+    });
     Ok(())
 }
 

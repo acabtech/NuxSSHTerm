@@ -145,10 +145,14 @@ fn encrypt_with_key(
     rand::thread_rng().fill_bytes(&mut nonce);
 
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| e.to_string())?;
-    let plaintext = serde_json::to_vec(blob).map_err(|e| e.to_string())?;
-    let ct = cipher
+    let mut plaintext = serde_json::to_vec(blob).map_err(|e| e.to_string())?;
+    let encrypted = cipher
         .encrypt(Nonce::from_slice(&nonce), plaintext.as_ref())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string());
+    // The serialized blob contains every stored session password; wipe the
+    // buffer once the ciphertext exists (issue #83), on the failure path too.
+    plaintext.zeroize();
+    let ct = encrypted?;
 
     let mut out = Vec::with_capacity(MAGIC.len() + SALT_LEN + NONCE_LEN + ct.len());
     out.extend_from_slice(MAGIC);
@@ -175,10 +179,14 @@ fn parse_vault(data: &[u8]) -> Result<VaultParts<'_>, String> {
 fn decrypt_with_key(data: &[u8], key: &[u8; KEY_LEN]) -> Result<VaultBlob, String> {
     let (_, nonce, ct) = parse_vault(data)?;
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| e.to_string())?;
-    let pt = cipher
+    let mut pt = cipher
         .decrypt(Nonce::from_slice(nonce), ct)
         .map_err(|_| "wrong master password or corrupted vault".to_string())?;
-    serde_json::from_slice(&pt).map_err(|e| e.to_string())
+    let blob = serde_json::from_slice(&pt);
+    // The plaintext JSON holds every stored session password; wipe the buffer
+    // on both paths instead of dropping it un-zeroized (issue #83).
+    pt.zeroize();
+    blob.map_err(|e| e.to_string())
 }
 
 /// Decrypt an on-disk layout back into the blob, the derived key, and its salt.
@@ -313,20 +321,53 @@ fn clear_auto_config() {
 /// Turn the opt-in setting off in `settings.json`. Shared by explicit disable,
 /// key revocation, and vault reset so no stale "enabled" flag survives.
 fn disable_auto_unlock_settings() -> Result<(), String> {
-    let mut settings = crate::store::load_settings();
-    settings.ui.vault_auto_unlock_enabled = false;
-    settings.ui.vault_auto_unlock_key_id.clear();
-    settings.ui.vault_auto_unlock_source = "none".into();
-    crate::store::save_settings(&settings)
+    crate::store::with_settings(|settings| {
+        settings.ui.vault_auto_unlock_enabled = false;
+        settings.ui.vault_auto_unlock_key_id.clear();
+        settings.ui.vault_auto_unlock_source = "none".into();
+    })
 }
 
 fn expand_path(path: &str) -> PathBuf {
-    if (path == "~" || path.starts_with("~/"))
-        && let Some(home) = dirs::home_dir()
-    {
-        return home.join(path.trim_start_matches("~/"));
+    if let Some(home) = dirs::home_dir() {
+        // A bare "~" is the home directory itself; trim_start_matches("~/")
+        // below would strip nothing and join a literal "~" child (#90).
+        if path == "~" {
+            return home;
+        }
+        if let Some(rest) = path.strip_prefix("~/") {
+            return home.join(rest);
+        }
     }
     PathBuf::from(path)
+}
+
+#[cfg(test)]
+mod expand_path_tests {
+    use super::*;
+
+    #[test]
+    fn expand_path_bare_tilde_is_home() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(expand_path("~"), home);
+    }
+
+    #[test]
+    fn expand_path_tilde_slash_is_home() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(expand_path("~/"), home);
+    }
+
+    #[test]
+    fn expand_path_tilde_prefixed_joins_home() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(expand_path("~/key.txt"), home.join("key.txt"));
+    }
+
+    #[test]
+    fn expand_path_plain_path_untouched() {
+        assert_eq!(expand_path("/etc/passwd"), PathBuf::from("/etc/passwd"));
+    }
 }
 
 /// Read the API key plaintext from the configured local-only source.
@@ -388,12 +429,17 @@ fn auto_unlock_key() -> Result<([u8; KEY_LEN], String), String> {
     let mut kek = kek_from_api_key(&key);
     let plain = open_with_key(&kek, &nonce, &wrapped);
     kek.zeroize();
-    let plain = plain?;
+    let mut plain = plain?;
+    // The unwrapped 32-byte vault key sits in this heap buffer; wipe it on
+    // every path once copied out (issue #81), like `kek` above and the
+    // returned zeroizing key.
     if plain.len() != KEY_LEN {
+        plain.zeroize();
         return Err("unwrapped vault key has the wrong length".into());
     }
     let mut vault_key = [0u8; KEY_LEN];
     vault_key.copy_from_slice(&plain);
+    plain.zeroize();
     Ok((vault_key, record.id))
 }
 
@@ -423,12 +469,52 @@ pub fn auto_unlock_status() -> AutoUnlockStatus {
 /// decrypt the blob, then drops all key material. Nothing is persisted/printed
 /// except the key id by the CLI caller.
 pub fn auto_unlock_headless() -> Result<String, String> {
-    let (mut vault_key, id) = auto_unlock_key()?;
+    let handle = headless_unlock()?;
+    // Prove the whole blob decrypts before reporting success.
     let data = std::fs::read(vault_path()).map_err(|e| e.to_string())?;
-    let result = decrypt_with_key(&data, &vault_key);
-    vault_key.zeroize();
-    result?;
-    Ok(id)
+    handle.decrypt_blob(&data)?;
+    Ok(handle.id().to_string())
+}
+
+/// A vault key recovered headlessly from the configured auto-unlock source.
+/// Holds the raw AES key in memory; zeroized on drop. The daemon (Phase B)
+/// keeps one alive across requests; the CLI drops it per operation.
+pub struct VaultKeyHandle {
+    key: [u8; KEY_LEN],
+    id: String,
+}
+
+impl VaultKeyHandle {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Decrypt the on-disk vault blob with this key.
+    pub fn decrypt_blob(&self, data: &[u8]) -> Result<VaultBlob, String> {
+        decrypt_with_key(data, &self.key)
+    }
+
+    /// The saved password for a session path, if any (no vault error when the
+    /// session simply has none).
+    pub fn password_for(&self, path_key: &str) -> Result<Option<String>, String> {
+        let data = std::fs::read(vault_path()).map_err(|e| e.to_string())?;
+        let blob = decrypt_with_key(&data, &self.key)?;
+        Ok(blob.sessions_with_passwords.get(path_key).cloned())
+    }
+}
+
+impl Drop for VaultKeyHandle {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+/// Verify the configured auto-unlock source and recover the vault key.
+/// Fails fast when auto-unlock is not configured (the caller decides whether
+/// that is fatal for the operation at hand).
+pub fn headless_unlock() -> Result<VaultKeyHandle, String> {
+    let (key, id) = auto_unlock_key()?;
+    Ok(VaultKeyHandle { key, id })
 }
 
 /// If the revoked key was the auto-unlock key, discard the wrapped copy and
@@ -495,9 +581,16 @@ pub fn vault_auto_unlock_enable(
     let (_, mut vault_key, _) = decrypt(&data, master.as_bytes())?;
 
     let mut kek = kek_from_api_key(&key);
-    let sealed = seal_with_key(&kek, &vault_key);
+    // Zeroize the vault key on the failure path too (issue #82): an early
+    // return used to skip `vault_key.zeroize()` below.
+    let (nonce, wrapped) = match seal_with_key(&kek, &vault_key) {
+        Ok(sealed) => sealed,
+        Err(e) => {
+            vault_key.zeroize();
+            return Err(e);
+        }
+    };
     kek.zeroize();
-    let (nonce, wrapped) = sealed?;
     vault_key.zeroize();
     write_auto_config(&AutoUnlockConfig {
         version: 1,

@@ -182,7 +182,7 @@ impl SftpSession {
     /// prevents zombies from every close/drop path (issue #56); waking waiters
     /// lets an in-flight `exec()` fail promptly instead of sleeping out its
     /// whole timeout (issue #57).
-    fn kill(&self) {
+    pub fn kill(&self) {
         self.healthy.store(false, Ordering::Release);
         if let Ok(mut c) = self.child.lock() {
             let _ = c.kill();
@@ -431,7 +431,11 @@ fn askpass_setup(id: &str, password: &str) -> Result<(PathBuf, PathBuf), String>
         let _ =
             std::fs::set_permissions(&helper, std::os::unix::fs::PermissionsExt::from_mode(0o700));
     }
-    let file = dir.join(format!(".sftp-askpass-{}", sanitize_id(id)));
+    // Unique per session, not just per id: a replacement session under the
+    // same id writes its own file before the old session's Drop removes its
+    // own, so the old drop can never unlink the new secret (issue #79).
+    let token = rand::random::<u64>();
+    let file = dir.join(format!(".sftp-askpass-{}-{token}", sanitize_id(id)));
     crate::pty::write_secret_file(&file, password)?;
     Ok((helper, file))
 }
@@ -632,7 +636,17 @@ pub fn sftp_list(
         .cloned()
         .ok_or("unknown sftp session")?;
     let timeout = Duration::from_secs(timeout_secs.unwrap_or(20).max(10));
-    let r = sess.exec(&format!("ls -la {}", quote(&path)?), timeout)?;
+    list_entries(&sess, &path, timeout)
+}
+
+/// Core of the commander `ls`: run `ls -la` on one session and parse it.
+/// Shared with the automation surface (CLI `sftp ls`, drive.rs).
+pub fn list_entries(
+    sess: &SftpSession,
+    path: &str,
+    timeout: Duration,
+) -> Result<Vec<SftpEntry>, String> {
+    let r = sess.exec(&format!("ls -la {}", quote(path)?), timeout)?;
     if !r.err.is_empty() {
         return Err(r.err.join(" | "));
     }
@@ -658,7 +672,18 @@ pub fn sftp_op(
         .cloned()
         .ok_or("unknown sftp session")?;
     let timeout = Duration::from_secs(timeout_secs.unwrap_or(20).max(10));
-    let cmd = match &op {
+    dispatch_op(&sess, &op, timeout)
+}
+
+/// Core op dispatcher, shared with the automation surface (drive.rs).
+/// Returns the raw window so the UI can surface transfer messages; an error
+/// is returned when stderr carried failure text.
+pub fn dispatch_op(
+    sess: &SftpSession,
+    op: &SftpOp,
+    timeout: Duration,
+) -> Result<ExecOutput, String> {
+    let cmd = match op {
         SftpOp::Mkdir { path } => format!("mkdir {}", quote(path)?),
         SftpOp::Rmdir { path } => format!("rmdir {}", quote(path)?),
         SftpOp::Rm { path } => format!("rm {}", quote(path)?),
@@ -680,7 +705,7 @@ pub fn sftp_op(
         }
         SftpOp::RmR { path, is_dir, .. } => {
             let mut warns = Vec::new();
-            rm_r(sess.as_ref(), path, *is_dir, &mut warns)?;
+            rm_r(sess, path, *is_dir, &mut warns)?;
             return if warns.is_empty() {
                 Ok(ExecOutput {
                     out: Vec::new(),
