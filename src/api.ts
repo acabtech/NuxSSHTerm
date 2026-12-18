@@ -1,11 +1,15 @@
 // Thin wrappers over the Tauri command surface (src-tauri/src/lib.rs).
 import { invoke } from "@tauri-apps/api/core";
+import { getVersion } from "@tauri-apps/api/app";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { LaunchSpec, SessionNode, UiSettings } from "./types";
 
 export const loadTree = () => invoke<SessionNode[]>("load_tree");
 export const saveTree = (tree: SessionNode[]) => invoke<void>("save_tree", { tree });
 export const getConfigDir = () => invoke<string>("config_dir");
+
+// App version from the Tauri runtime (single source of truth: tauri.conf.json).
+export const appVersion = () => getVersion();
 
 // ---- Optional integrations (issues #22, #23) ----
 export interface AutoUnlockStatus {
