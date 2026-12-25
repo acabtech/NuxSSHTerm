@@ -470,6 +470,16 @@ fn session_exec(
     command: &str,
     timeout_secs: u64,
 ) -> Result<Value, Value> {
+    // The exec protocol is line-based: the command is written as a single line
+    // followed by the marker echo. Embedded newlines would run extra lines
+    // ahead of the marker, so reject them at the API boundary.
+    if command.contains('\n') || command.contains('\r') {
+        return Err(json_error(
+            -32602,
+            "command must not contain newlines",
+            Value::Null,
+        ));
+    }
     let sess =
         {
             let map = inner.sessions.lock().unwrap();
@@ -706,5 +716,20 @@ mod tests {
         assert_eq!(e["code"], -32000);
         let e = session_close(&inner, "nope").unwrap_err();
         assert_eq!(e["code"], -32000);
+    }
+
+    #[test]
+    fn exec_rejects_newlines_in_command() {
+        let inner = Arc::new(DaemonInner {
+            vault: Mutex::new(None),
+            sessions: Mutex::new(HashMap::new()),
+            events: Mutex::new(VecDeque::new()),
+            seq: AtomicU64::new(1),
+        });
+        for cmd in ["echo hi\necho pwned", "echo hi\recho pwned"] {
+            let e = session_exec(&inner, "s0", cmd, 1).unwrap_err();
+            assert_eq!(e["code"], -32602);
+            assert!(e["message"].as_str().unwrap().contains("newline"));
+        }
     }
 }

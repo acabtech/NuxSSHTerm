@@ -9,6 +9,13 @@ use quick_xml::Reader;
 use quick_xml::events::Event;
 use std::io::prelude::*;
 
+/// Upper bound on the reassembled base64 payload accepted from a backup file
+/// (before decoding), so a hostile input cannot make us allocate without bound.
+const MAX_BACKUP_B64_LEN: usize = 64 * 1024 * 1024;
+/// Upper bound on the decompressed backup payload, so a small gzip bomb in a
+/// (possibly untrusted) backup file cannot exhaust memory during import.
+const MAX_BACKUP_PAYLOAD_BYTES: u64 = 256 * 1024 * 1024;
+
 fn decode_container_name(raw: &str) -> String {
     // Some WinSSHTerm versions store container names as base64(UTF-8); real
     // exports usually store the name verbatim. Only accept a base64 decode when
@@ -140,18 +147,32 @@ pub fn parse_backup_envelope(xml: &str) -> Result<BackupEnvelope, String> {
     for part in chunks {
         b64.push_str(&part);
     }
+    if b64.len() > MAX_BACKUP_B64_LEN {
+        return Err(format!(
+            "backup payload is too large: {} bytes of base64 exceeds the {} MB limit",
+            b64.len(),
+            MAX_BACKUP_B64_LEN / (1024 * 1024)
+        ));
+    }
 
     // base64 → gzip bytes.
     let compressed = B64
         .decode(b64.as_bytes())
         .map_err(|e| format!("backup payload is not valid base64: {e}"))?;
 
-    // gzip → the backup payload.
-    let mut decoder = GzDecoder::new(&compressed[..]);
+    // gzip → the backup payload. Cap the expansion so a gzip-bomb payload
+    // can't exhaust memory on import.
+    let mut decoder = GzDecoder::new(&compressed[..]).take(MAX_BACKUP_PAYLOAD_BYTES);
     let mut plain: Vec<u8> = Vec::new();
     let _ = decoder
         .read_to_end(&mut plain)
         .map_err(|e| format!("backup payload is not valid gzip data: {e}"))?;
+    if decoder.limit() == 0 {
+        return Err(format!(
+            "decompressed backup payload exceeds the {} MB limit",
+            MAX_BACKUP_PAYLOAD_BYTES / (1024 * 1024)
+        ));
+    }
 
     // The payload is normally a protobuf envelope; some older/simple payloads
     // are the connections.xml document directly (no key file in that case).
@@ -483,6 +504,32 @@ mod tests {
     /// Build a WinSSHTerm compressed backup from a node tree (payload = raw XML).
     fn make_backup(tree: Vec<Node>) -> String {
         wrap_backup(write_connections(&tree).as_bytes())
+    }
+
+    #[test]
+    fn oversized_decompressed_backup_is_rejected() {
+        // A tiny gzip stream whose expansion passes MAX_BACKUP_PAYLOAD_BYTES
+        // must be rejected instead of read fully into memory.
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        std::io::copy(
+            &mut std::io::repeat(b'A').take(MAX_BACKUP_PAYLOAD_BYTES + (1 << 20)),
+            &mut enc,
+        )
+        .unwrap();
+        let compressed = enc.finish().unwrap();
+        let b64 = B64.encode(&compressed);
+
+        let mut data = String::new();
+        for (n, i) in (0..b64.len()).step_by(100).enumerate() {
+            let end = (i + 100).min(b64.len());
+            data.push_str(&format!("        <c n=\"{n}\">{}</c>\n", &b64[i..end]));
+        }
+        let backup = format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<WinSSHTerm_Backup Version=\"1\">\n    <CreationDate>1/1/2026 12:00:00 AM</CreationDate>\n    <Data>\n{data}    </Data>\n</WinSSHTerm_Backup>"
+        );
+
+        let err = parse_backup(&backup).unwrap_err();
+        assert!(err.contains("exceeds"), "unexpected error: {err}");
     }
 
     /// Append a protobuf base-128 varint to `out`.
