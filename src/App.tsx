@@ -290,6 +290,7 @@ export default function App() {
 
   // Restore once, after settings have actually loaded from disk.
   const settingsLoadedRef = useRef(false);
+  const restoringWorkspaceRef = useRef(false);
   const settingsLoadKey = JSON.stringify({ r: ui.restoreTabs, t: ui.terminal });
   useEffect(() => {
     if (!settingsLoaded || settingsLoadedRef.current) return;
@@ -304,6 +305,7 @@ export default function App() {
         } | null;
         if (snap && Array.isArray(snap.tabs) && snap.tabs.length > 0) {
           const restored = snap.tabs.map((t) => ({ ...t, password: undefined, exited: false }));
+          restoringWorkspaceRef.current = true;
           tabsApi.setTabs(restored);
           if (snap.layout) setLayout(snap.layout as Parameters<typeof setLayout>[0]);
           if (snap.activeLeafId) setActiveLeafId(snap.activeLeafId);
@@ -428,16 +430,30 @@ export default function App() {
     [openTerminalFromSpec],
   );
 
-  // When a tab is newly opened (reconcile placed it), focus its leaf once.
+  // When a tab is newly opened, focus its leaf once reconcile has placed it.
+  // The tab-id effect records the new tab; the layout effect resolves its
+  // leaf from the post-reconcile tree (a split assigns fresh leaf ids, so the
+  // pre-reconcile layout would miss it — issue #111).
   const lastTabCount = useRef(tabs.length);
+  const pendingFocusTabId = useRef<string | null>(null);
   useEffect(() => {
-    if (tabs.length > lastTabCount.current) {
-      const nt = tabs[tabs.length - 1];
-      const leafId = findLeafByTab(layout, nt?.id ?? "");
-      if (leafId) setActiveLeafId(leafId);
+    if (restoringWorkspaceRef.current) {
+      restoringWorkspaceRef.current = false;
+      pendingFocusTabId.current = null;
+    } else if (tabs.length > lastTabCount.current) {
+      pendingFocusTabId.current = tabs[tabs.length - 1]?.id ?? null;
     }
     lastTabCount.current = tabs.length;
   }, [tabIdsKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    const pending = pendingFocusTabId.current;
+    if (!pending) return;
+    const leafId = findLeafByTab(layout, pending);
+    if (leafId) {
+      setActiveLeafId(leafId);
+      pendingFocusTabId.current = null;
+    }
+  }, [layout]);
 
   // open a session, showing the "no host configured" modal when needed.
   const openSessionChecked = useCallback(
