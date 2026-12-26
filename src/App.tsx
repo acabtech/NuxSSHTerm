@@ -116,6 +116,7 @@ export default function App() {
     updateTransfer,
     updateSidebar,
     updateAuth,
+    loaded: settingsLoaded,
     save: saveSettings,
     } = useSettings(notify);
 
@@ -196,6 +197,7 @@ export default function App() {
   const treeApi = useSessionTree(notify);
   const {
     tree,
+    treeLoaded,
     setTree,
     selectedPath,
     setSelectedPath,
@@ -290,7 +292,7 @@ export default function App() {
   const settingsLoadedRef = useRef(false);
   const settingsLoadKey = JSON.stringify({ r: ui.restoreTabs, t: ui.terminal });
   useEffect(() => {
-    if (settingsLoadedRef.current) return;
+    if (!settingsLoaded || settingsLoadedRef.current) return;
     settingsLoadedRef.current = true;
     (async () => {
       try {
@@ -312,7 +314,7 @@ export default function App() {
       }
     })();
     // Run once, once settings came off disk (key changes when loaded).
-  }, [settingsLoadKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [settingsLoaded, settingsLoadKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Persist the workspace snapshot (debounced) whenever tabs/layout change.
   useEffect(() => {
@@ -505,7 +507,7 @@ export default function App() {
   // A `cancelled` guard (same pattern as CommanderView's SFTP open) keeps a
   // still-pending hydration from re-applying secrets after the vault locks.
   useEffect(() => {
-    if (!vaultStatus.unlocked) return;
+    if (!vaultStatus.unlocked || !treeLoaded) return;
     let cancelled = false;
     (async () => {
       try {
@@ -521,7 +523,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [vaultStatus.unlocked, vaultGetPasswords, setTree, notify]);
+  }, [vaultStatus.unlocked, treeLoaded, vaultGetPasswords, setTree, notify]);
 
   // When the vault is locked, drop every password from the in-memory tree.
   useEffect(() => {

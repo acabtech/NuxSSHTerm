@@ -33,6 +33,7 @@ function normalizeBellStyle(v: unknown): UiSettings["terminal"]["bellStyle"] {
 export function useSettings(notify: (msg: string, kind?: "info" | "success" | "error") => void) {
   const [ui, setUi] = useState<UiSettings>(DEFAULT_UI_SETTINGS);
   const loaded = useRef(false);
+  const [loadedState, setLoadedState] = useState(false);
 
   useEffect(() => {
     (async () => {
@@ -114,6 +115,7 @@ export function useSettings(notify: (msg: string, kind?: "info" | "success" | "e
         // not running under Tauri (vite dev alone) — keep defaults
       } finally {
         loaded.current = true;
+        setLoadedState(true);
       }
     })();
   }, []);
@@ -148,15 +150,19 @@ export function useSettings(notify: (msg: string, kind?: "info" | "success" | "e
   }, []);
 
   const save = useCallback(async () => {
+    if (!loadedState) {
+      notify("Settings are still loading — try again in a moment", "error");
+      return;
+    }
     try {
       await setUiSettings(ui);
       notify("Settings saved", "success");
     } catch (e) {
       notify(`Could not save settings: ${String(e)}`, "error");
     }
-  }, [ui, notify]);
+  }, [ui, notify, loadedState]);
 
-  return { ui, update, updateTerminal, updateTransfer, updateSidebar, updateAuth, save };
+  return { ui, loaded: loadedState, update, updateTerminal, updateTransfer, updateSidebar, updateAuth, save };
 }
 
 /** Clamp the persisted sidebar width into the valid range (200–560 px). */

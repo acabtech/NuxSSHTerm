@@ -25,6 +25,7 @@ export function useSessionTree(notify: (msg: string, kind?: "info" | "success" |
   const [selectedPath, setSelectedPath] = useState<number[] | null>(null);
   const [configDir, setConfigDir] = useState("");
   const treeLoaded = useRef(false);
+  const [treeReady, setTreeReady] = useState(false);
 
   // initial load
   useEffect(() => {
@@ -34,6 +35,7 @@ export function useSessionTree(notify: (msg: string, kind?: "info" | "success" |
         setTree(t);
         setConfigDir(dir);
         treeLoaded.current = true;
+        setTreeReady(true);
         notify(`Loaded ${t.length} top-level entries`);
       } catch (e) {
         notify(`Load failed: ${String(e)}`, "error");
@@ -57,24 +59,35 @@ export function useSessionTree(notify: (msg: string, kind?: "info" | "success" |
 
   const connCount = useMemo(() => countConnections(tree), [tree]);
 
+  // Mutations before the initial load resolves would be applied to the empty
+  // placeholder tree and then silently replaced by the loaded tree, so they
+  // are refused until `treeReady` flips. (issue #119)
+  const refuseEarly = useCallback(() => {
+    if (treeReady) return false;
+    notify("Connections are still loading — try again in a moment", "info");
+    return true;
+  }, [treeReady, notify]);
+
   const updateNode = useCallback(
     (patch: Partial<SessionNode>) => {
-      if (!selectedPath) return;
+      if (refuseEarly() || !selectedPath) return;
       setTree((t) => updateAt(t, selectedPath, patch));
     },
-    [selectedPath],
+    [selectedPath, refuseEarly],
   );
 
   const toggleNode = useCallback((path: number[]) => {
+    if (refuseEarly()) return;
     setTree((t) => {
       const n = getAt(t, path);
       if (n?.type === "Container") return updateAt(t, path, { expanded: !n.expanded });
       return t;
     });
-  }, []);
+  }, [refuseEarly]);
 
   const addSession = useCallback(
     (asContainer: boolean, defaults?: { forwardAgent?: boolean; privateKey?: string }) => {
+      if (refuseEarly()) return;
       const parentPath = selectedPath && selected?.type === "Container" ? selectedPath : [];
       const node = emptyNode(
         asContainer ? "New folder" : "New session",
@@ -87,11 +100,11 @@ export function useSessionTree(notify: (msg: string, kind?: "info" | "success" |
       setTree((t) => insertAt(t, parentPath, node));
       notify(asContainer ? "Folder added" : "Session added");
     },
-    [selected, selectedPath, notify],
+    [selected, selectedPath, notify, refuseEarly],
   );
 
   const duplicateSelected = useCallback(() => {
-    if (!selectedPath) return;
+    if (refuseEarly() || !selectedPath) return;
     const node = getAt(tree, selectedPath);
     if (!node) return;
     const copy: SessionNode = JSON.parse(JSON.stringify(node));
@@ -99,33 +112,37 @@ export function useSessionTree(notify: (msg: string, kind?: "info" | "success" |
     const parentPath = selectedPath.slice(0, -1);
     setTree((t) => insertAt(t, parentPath, copy));
     notify(`Duplicated "${node.name}"`);
-  }, [selectedPath, tree, notify]);
+  }, [selectedPath, tree, notify, refuseEarly]);
 
   const deleteSelected = useCallback(() => {
-    if (!selectedPath) return;
+    if (refuseEarly() || !selectedPath) return;
     const node = getAt(tree, selectedPath);
     if (!node) return;
     setTree((t) => removeAt(t, selectedPath));
     setSelectedPath(null);
     notify(`Deleted "${node.name}"`);
-  }, [selectedPath, tree, notify]);
+  }, [selectedPath, tree, notify, refuseEarly]);
 
   const toggleFavorite = useCallback((path: number[]) => {
+    if (refuseEarly()) return;
     setTree((t) => {
       const n = getAt(t, path);
       if (n?.type === "Connection") return updateAt(t, path, { favorite: !n.favorite });
       return t;
     });
-  }, []);
+  }, [refuseEarly]);
 
   const expandAll = useCallback(
-    (expanded: boolean) =>
-      setTree((t) => mapAll(t, (n) => (n.type === "Container" ? { ...n, expanded } : n))),
-    [],
+    (expanded: boolean) => {
+      if (refuseEarly()) return;
+      setTree((t) => mapAll(t, (n) => (n.type === "Container" ? { ...n, expanded } : n)));
+    },
+    [refuseEarly],
   );
 
   const runImport = useCallback(
     async (path: string): Promise<ImportResult> => {
+      if (refuseEarly()) return { ok: false, error: "Connections are still loading" };
       try {
         const imported = await importConnectionsFile(path);
         setTree(imported);
@@ -137,11 +154,12 @@ export function useSessionTree(notify: (msg: string, kind?: "info" | "success" |
         return { ok: false, error: String(e) };
       }
     },
-    [notify],
+    [notify, refuseEarly],
   );
 
   const runExport = useCallback(
     async (path: string): Promise<ExportResult> => {
+      if (refuseEarly()) return { ok: false, error: "Connections are still loading" };
       try {
         await exportConnectionsFile(path, tree);
         notify(`Exported connections to ${path}`);
@@ -151,11 +169,12 @@ export function useSessionTree(notify: (msg: string, kind?: "info" | "success" |
         return { ok: false, error: String(e) };
       }
     },
-    [tree, notify],
+    [tree, notify, refuseEarly],
   );
 
   return {
     tree,
+    treeLoaded: treeReady,
     setTree,
     selectedPath,
     setSelectedPath,
