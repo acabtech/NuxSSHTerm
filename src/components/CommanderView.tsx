@@ -78,6 +78,9 @@ export function CommanderView({ tab, active, transfer, onToast, onOpenTerminal }
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
   const [status, setStatus] = useState("Connected — ready");
   const [fatal, setFatal] = useState<string | null>(null);
+  // True once the initial SFTP/local init has resolved and listings loaded;
+  // file operations must not join paths onto the pre-init empty cwds (#112).
+  const [ready, setReady] = useState(false);
   const [props, setProps] = useState<{ side: Side; name: string; path: string; perms: string; size: number; owner: string; group: string; mtime: string; is_dir: boolean; is_link: boolean } | null>(null);
 
   const mounted = useRef(true);
@@ -142,8 +145,8 @@ export function CommanderView({ tab, active, transfer, onToast, onOpenTerminal }
         setRemoteCwd(cwd);
         setLocalCwd(initialLocal);
         setStatus(`${tab.target} — SFTP connected`);
-        void refreshRemote(cwd);
-        void refreshLocal(initialLocal);
+        await Promise.all([refreshRemote(cwd), refreshLocal(initialLocal)]);
+        if (!cancelled) setReady(true);
       } catch (e) {
         if (!cancelled) {
           setFatal(String(e));
@@ -164,6 +167,12 @@ export function CommanderView({ tab, active, transfer, onToast, onOpenTerminal }
   useEffect(() => {
     if (active && remoteCwd && localCwd) void refreshBoth(remoteCwd, localCwd);
   }, [active, remoteCwd, localCwd, refreshBoth]);
+
+  const ensureReady = useCallback(() => {
+    if (ready) return true;
+    onToast("Still connecting — try again in a moment", "info");
+    return false;
+  }, [ready, onToast]);
 
   const run = useCallback(
     async (msg: string, fn: () => Promise<unknown>) => {
@@ -211,6 +220,7 @@ export function CommanderView({ tab, active, transfer, onToast, onOpenTerminal }
   );
 
   const copySelection = useCallback(async () => {
+    if (!ensureReady()) return;
     const src = focus;
     const entry = selectedEntry(src);
     if (!entry) {
@@ -253,9 +263,10 @@ export function CommanderView({ tab, active, transfer, onToast, onOpenTerminal }
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focus, selectedEntry, localCwd, remoteCwd, localEntries, remoteEntries, transfer.confirmBeforeOverwrite, tab.id, run, onToast, refreshBoth]);
+  }, [focus, selectedEntry, localCwd, remoteCwd, localEntries, remoteEntries, transfer.confirmBeforeOverwrite, tab.id, run, onToast, refreshBoth, ensureReady]);
 
   const moveSelection = useCallback(async () => {
+    if (!ensureReady()) return;
     const src = focus;
     const entry = selectedEntry(src);
     if (!entry) {
@@ -300,9 +311,10 @@ export function CommanderView({ tab, active, transfer, onToast, onOpenTerminal }
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focus, selectedEntry, localCwd, remoteCwd, localEntries, remoteEntries, transfer.confirmBeforeOverwrite, tab.id, run, onToast, refreshBoth]);
+  }, [focus, selectedEntry, localCwd, remoteCwd, localEntries, remoteEntries, transfer.confirmBeforeOverwrite, tab.id, run, onToast, refreshBoth, ensureReady]);
 
   const makeDir = useCallback(async (side: Side = focus) => {
+    if (!ensureReady()) return;
     const name = window.prompt(`Create folder in ${side === "remote" ? remoteCwd : localCwd}:`);
     if (!name) return;
     const path = joinPath(side === "remote" ? (remoteCwd ?? "/") : localCwd, name);
@@ -322,9 +334,10 @@ export function CommanderView({ tab, active, transfer, onToast, onOpenTerminal }
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focus, remoteCwd, localCwd, tab.id, run, onToast, refreshRemote, refreshLocal]);
+  }, [focus, remoteCwd, localCwd, tab.id, run, onToast, refreshRemote, refreshLocal, ensureReady]);
 
   const deleteSelection = useCallback(async (side: Side = focus) => {
+    if (!ensureReady()) return;
     const entry = selectedEntry(side);
     if (!entry) {
       onToast("Select an item in the focused pane first", "error");
@@ -349,7 +362,7 @@ export function CommanderView({ tab, active, transfer, onToast, onOpenTerminal }
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [focus, selectedEntry, remoteCwd, localCwd, transfer.confirmBeforeDelete, tab.id, run, onToast, refreshRemote, refreshLocal]);
+  }, [focus, selectedEntry, remoteCwd, localCwd, transfer.confirmBeforeDelete, tab.id, run, onToast, refreshRemote, refreshLocal, ensureReady]);
 
   const showProperties = useCallback((side: Side = focus) => {
     const entry = selectedEntry(side);
@@ -391,6 +404,12 @@ export function CommanderView({ tab, active, transfer, onToast, onOpenTerminal }
       const ctrl = e.ctrlKey;
       // Don't hijack keys while the user edits a path bar.
       if ((e.target as HTMLElement).tagName === "INPUT") return;
+      if (["F5", "F6", "F7", "F8", "Enter", "Backspace"].includes(k) && !ready) {
+        e.preventDefault();
+        e.stopPropagation();
+        ensureReady();
+        return;
+      }
       if (ctrl && k.toLowerCase() === "t") {
         e.preventDefault();
         e.stopPropagation();
@@ -431,7 +450,7 @@ export function CommanderView({ tab, active, transfer, onToast, onOpenTerminal }
         cd(focus, focus === "remote" ? parentPath(remoteCwd ?? "/") : parentPath(localCwd));
       }
     },
-    [onOpenTerminal, tab, refreshBoth, remoteCwd, localCwd, copySelection, moveSelection, makeDir, deleteSelection, showProperties, openSelection, cd, focus],
+    [onOpenTerminal, tab, refreshBoth, remoteCwd, localCwd, copySelection, moveSelection, makeDir, deleteSelection, showProperties, openSelection, cd, focus, ready, ensureReady],
   );
 
   // When this commander becomes the active tab, grab keyboard focus.
@@ -468,6 +487,7 @@ export function CommanderView({ tab, active, transfer, onToast, onOpenTerminal }
           <input
             value={cwd}
             spellCheck={false}
+            disabled={!ready}
             onChange={(e) => {
               if (side === "remote") setRemoteCwd(e.target.value);
               else setLocalCwd(e.target.value);
