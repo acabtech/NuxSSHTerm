@@ -40,14 +40,119 @@ pub struct Event {
     pub detail: String,
 }
 
+/// Bounds on a persistent session's buffered stdout/stderr (issue #121).
+const MAX_SESSION_LINES: usize = 2000;
+const MAX_SESSION_BYTES: usize = 1024 * 1024;
+const MAX_SESSION_LINE_BYTES: usize = 64 * 1024;
+const TRUNCATION_MARKER: &str = "[earlier output truncated]";
+
+/// A bounded FIFO of output lines. Oldest lines are dropped once the line or
+/// byte cap is exceeded, and `dropped` records that truncation happened.
+/// Absolute sequence numbers (`base + index`) let an in-flight exec find its
+/// completion marker even after older lines have been evicted.
+#[derive(Default)]
+struct SessionBuffer {
+    lines: Vec<String>,
+    bytes: usize,
+    base: u64,
+    dropped: bool,
+}
+
+impl SessionBuffer {
+    fn push(&mut self, mut line: String) {
+        if line.len() > MAX_SESSION_LINE_BYTES {
+            let mut cut = MAX_SESSION_LINE_BYTES;
+            while cut > 0 && !line.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            line.truncate(cut);
+            line.push_str(" …[line truncated]");
+        }
+        self.bytes = self.bytes.saturating_add(line.len() + 1);
+        self.lines.push(line);
+        while self.lines.len() > MAX_SESSION_LINES
+            || (self.bytes > MAX_SESSION_BYTES && self.lines.len() > 1)
+        {
+            let removed = self.lines.remove(0);
+            self.bytes = self.bytes.saturating_sub(removed.len() + 1);
+            self.base += 1;
+            self.dropped = true;
+        }
+    }
+
+    fn end_seq(&self) -> u64 {
+        self.base + self.lines.len() as u64
+    }
+
+    fn find_marker(&self, start: u64, marker: &str) -> Option<(usize, String)> {
+        self.lines
+            .iter()
+            .enumerate()
+            .find(|(i, l)| self.base + *i as u64 >= start && l.starts_with(marker))
+            .map(|(i, l)| (i, l.clone()))
+    }
+
+    fn lines_between(&self, start: u64, end_excl: u64) -> Vec<String> {
+        self.lines
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                let seq = self.base + *i as u64;
+                seq >= start && seq < end_excl
+            })
+            .map(|(_, l)| l.clone())
+            .collect()
+    }
+
+    fn take_through(&mut self, idx: usize) {
+        let n = idx + 1;
+        for removed in self.lines.drain(..n) {
+            self.bytes = self.bytes.saturating_sub(removed.len() + 1);
+        }
+        self.base += n as u64;
+    }
+
+    /// Drain everything; returns the lines and whether anything was dropped.
+    fn take_all(&mut self) -> (Vec<String>, bool) {
+        let lines = std::mem::take(&mut self.lines);
+        self.bytes = 0;
+        self.base += lines.len() as u64;
+        let dropped = self.dropped;
+        self.dropped = false;
+        (lines, dropped)
+    }
+}
+
+fn read_session_lines<R: BufRead>(
+    mut reader: R,
+    buf: Arc<Mutex<SessionBuffer>>,
+    progress: Option<Arc<Condvar>>,
+) {
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                while line.ends_with('\n') || line.ends_with('\r') {
+                    line.pop();
+                }
+                buf.lock().unwrap().push(line);
+                if let Some(p) = &progress {
+                    p.notify_all();
+                }
+            }
+        }
+    }
+}
+
 /// A long-lived piped ssh shell managed by the daemon.
 struct DaemonSession {
     path_key: String,
     target: String,
     stdin: Mutex<std::process::ChildStdin>,
-    /// Lines seen on stdout (banner, command output, markers).
-    out: Arc<Mutex<Vec<String>>>,
-    err: Arc<Mutex<Vec<String>>>,
+    /// Lines seen on stdout (banner, command output, markers), bounded.
+    out: Arc<Mutex<SessionBuffer>>,
+    err: Arc<Mutex<SessionBuffer>>,
     /// Signalled by the reader thread whenever new stdout arrives.
     progress: Arc<Condvar>,
     dead: AtomicBool,
@@ -376,28 +481,23 @@ fn session_open(inner: &Arc<DaemonInner>, path: &str) -> Result<Value, Value> {
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
 
-    let out = Arc::new(Mutex::new(Vec::new()));
+    let out = Arc::new(Mutex::new(SessionBuffer::default()));
     let progress = Arc::new(Condvar::new());
-    // Reader threads feed the shared buffers and wake exec waiters.
+    // Reader threads feed the bounded shared buffers and wake exec waiters.
     {
         let out = Arc::clone(&out);
         let progress = progress.clone();
         std::thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                out.lock().unwrap().push(line);
-                progress.notify_all();
-            }
+            read_session_lines(BufReader::new(stdout), out, Some(progress));
         });
     }
-    let err = Arc::new(Mutex::new(Vec::new()));
-    let err_reader = Arc::clone(&err);
-    std::thread::spawn(move || {
-        let reader = BufReader::new(stderr);
-        for line in reader.lines().map_while(Result::ok) {
-            err_reader.lock().unwrap().push(line);
-        }
-    });
+    let err = Arc::new(Mutex::new(SessionBuffer::default()));
+    {
+        let err = Arc::clone(&err);
+        std::thread::spawn(move || {
+            read_session_lines(BufReader::new(stderr), err, None);
+        });
+    }
 
     let target = format!(
         "{}@{}:{}",
@@ -490,6 +590,8 @@ fn session_exec(
     if sess.dead.load(Ordering::Acquire) {
         return Err(json_error(-32000, "session is dead", Value::Null));
     }
+    // Absolute position in the stdout stream where this command starts.
+    let start = sess.out.lock().unwrap().end_seq();
     let marker = format!("NX_DONE_{}", SESSION_SEQ.fetch_add(1, Ordering::Relaxed));
     {
         let mut stdin = sess.stdin.lock().unwrap();
@@ -506,24 +608,31 @@ fn session_exec(
     // new stdout line.
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs.max(1));
     let mut out = sess.out.lock().unwrap();
-    let start = out.len();
     loop {
-        let marker_line = out.iter().skip(start).position(|l| l.starts_with(&marker));
-        if let Some(pos) = marker_line {
-            let stdout: Vec<String> = out.iter().skip(start).take(pos).cloned().collect();
-            let marker_text = &out[start + pos];
+        if let Some((idx, marker_text)) = out.find_marker(start, &marker) {
+            let marker_seq = out.base + idx as u64;
+            let stdout = out.lines_between(start, marker_seq);
+            let truncated = out.dropped;
+            out.take_through(idx);
+            out.dropped = false;
             let exit = marker_text
                 .rsplit('_')
                 .next()
                 .and_then(|c| c.parse::<i32>().ok());
-            // Drain everything up to and including the marker.
-            out.drain(..start + pos + 1);
             drop(out);
-            let stderr = sess.err.lock().unwrap().drain(..).collect::<Vec<_>>();
+            let (stderr, err_truncated) = sess.err.lock().unwrap().take_all();
             inner.emit(
                 "session.exec",
                 format!("{id} exit={:?}", exit.unwrap_or(-1)),
             );
+            let mut stdout = stdout;
+            if truncated {
+                stdout.insert(0, TRUNCATION_MARKER.to_string());
+            }
+            let mut stderr = stderr;
+            if err_truncated {
+                stderr.insert(0, TRUNCATION_MARKER.to_string());
+            }
             return Ok(json!({
                 "id": id,
                 "exit": exit,
@@ -533,8 +642,9 @@ fn session_exec(
         }
         let remaining = deadline.checked_duration_since(std::time::Instant::now());
         let Some(wait) = remaining else {
-            out.drain(..start);
+            out.take_all();
             drop(out);
+            let _ = sess.err.lock().unwrap().take_all();
             return Err(json_error(
                 -32000,
                 "timed out waiting for command completion",
@@ -547,8 +657,9 @@ fn session_exec(
             .map_err(|_| json_error(-32000, "session buffer poisoned", Value::Null))?;
         out = guard;
         if sess.dead.load(Ordering::Acquire) {
-            out.drain(..start);
+            out.take_all();
             drop(out);
+            let _ = sess.err.lock().unwrap().take_all();
             return Err(json_error(
                 -32000,
                 "session died while command was running",
@@ -567,10 +678,14 @@ fn session_read(inner: &Arc<DaemonInner>, id: &str) -> Result<Value, Value> {
                 json_error(-32000, &format!("unknown session id {id}"), Value::Null)
             })?)
         };
-    let mut out = sess.out.lock().unwrap();
-    let stdout: Vec<String> = out.drain(..).collect();
-    drop(out);
-    let stderr: Vec<String> = sess.err.lock().unwrap().drain(..).collect();
+    let (mut stdout, out_truncated) = sess.out.lock().unwrap().take_all();
+    let (mut stderr, err_truncated) = sess.err.lock().unwrap().take_all();
+    if out_truncated {
+        stdout.insert(0, TRUNCATION_MARKER.to_string());
+    }
+    if err_truncated {
+        stderr.insert(0, TRUNCATION_MARKER.to_string());
+    }
     Ok(json!({
         "id": id,
         "alive": !sess.dead.load(Ordering::Acquire),
@@ -731,5 +846,40 @@ mod tests {
             assert_eq!(e["code"], -32602);
             assert!(e["message"].as_str().unwrap().contains("newline"));
         }
+    }
+
+    #[test]
+    fn session_buffer_caps_lines_and_records_truncation() {
+        let mut b = SessionBuffer::default();
+        for i in 0..(MAX_SESSION_LINES + 50) {
+            b.push(format!("line {i}"));
+        }
+        assert_eq!(b.lines.len(), MAX_SESSION_LINES);
+        assert!(b.dropped);
+        assert_eq!(b.lines[0], "line 50");
+        assert!(b.bytes <= MAX_SESSION_BYTES + MAX_SESSION_LINE_BYTES);
+        // A marker pushed after a flood is still found even though older
+        // lines (including ones before the exec start) were evicted.
+        let start = b.end_seq();
+        for i in 0..(MAX_SESSION_LINES + 10) {
+            b.push(format!("flood {i}"));
+        }
+        b.push("NX_DONE_1_0".into());
+        let (idx, text) = b.find_marker(start, "NX_DONE_1_").expect("marker found");
+        assert_eq!(text, "NX_DONE_1_0");
+        let before = b.lines_between(start, b.base + idx as u64);
+        assert_eq!(before.len(), MAX_SESSION_LINES - 1);
+        let (all, dropped) = b.take_all();
+        assert!(dropped);
+        assert!(all.len() <= MAX_SESSION_LINES);
+        assert!(!b.dropped);
+    }
+
+    #[test]
+    fn session_buffer_truncates_giant_single_line() {
+        let mut b = SessionBuffer::default();
+        b.push("x".repeat(MAX_SESSION_LINE_BYTES * 2));
+        assert!(b.lines[0].len() <= MAX_SESSION_LINE_BYTES + 40);
+        assert!(b.lines[0].ends_with("…[line truncated]") || b.lines[0].ends_with("[line truncated]"));
     }
 }
