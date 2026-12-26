@@ -377,12 +377,47 @@ fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Result<(Option<i32
     }
 }
 
+/// Upper bound on captured stdout/stderr per exec. Output beyond this is
+/// drained and discarded (so the remote child never blocks on a full pipe)
+/// and a truncation marker is appended.
+const MAX_EXEC_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
 fn drain_to_string<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> String {
+    drain_to_string_capped(pipe, MAX_EXEC_OUTPUT_BYTES)
+}
+
+fn drain_to_string_capped<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+    limit: usize,
+) -> String {
     let mut buf = Vec::new();
+    let mut truncated = false;
     if let Some(mut p) = pipe {
-        let _ = p.read_to_end(&mut buf);
+        let mut chunk = [0u8; 8192];
+        loop {
+            match p.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = limit.saturating_sub(buf.len());
+                    if room >= n {
+                        buf.extend_from_slice(&chunk[..n]);
+                    } else {
+                        if room > 0 {
+                            buf.extend_from_slice(&chunk[..room]);
+                        }
+                        truncated = true;
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
     }
-    String::from_utf8_lossy(&buf).into_owned()
+    let mut s = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        s.push_str(&format!("\n[output truncated at {limit} bytes]\n"));
+    }
+    s
 }
 
 /* --------------------------------- sftp ---------------------------------- */
@@ -744,5 +779,17 @@ mod tests {
             o.stdout
         );
         assert!(!o.timed_out);
+    }
+
+    #[test]
+    fn drain_caps_large_output_but_drains_pipe() {
+        let data = vec![b'a'; 100_000];
+        let out = drain_to_string_capped(Some(std::io::Cursor::new(data)), 1024);
+        assert!(out.starts_with(&"a".repeat(1024)));
+        assert!(out.contains("[output truncated at 1024 bytes]"));
+        assert!(out.len() < 1100, "len {}", out.len());
+        // Under the cap, no marker.
+        let small = drain_to_string_capped(Some(std::io::Cursor::new(b"hello".to_vec())), 1024);
+        assert_eq!(small, "hello");
     }
 }
