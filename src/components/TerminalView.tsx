@@ -231,12 +231,17 @@ export function TerminalView({ tab, active, term: termSettings }: { tab: Tab; ac
       }
     };
 
+    let flashTimer: number | null = null;
     const showVisual = () => {
+      if (flashTimer !== null) window.clearTimeout(flashTimer);
       host.classList.remove("term-bell-flash");
       // force reflow to restart animation
       void host.offsetWidth;
       host.classList.add("term-bell-flash");
-      window.setTimeout(() => host.classList.remove("term-bell-flash"), 220);
+      flashTimer = window.setTimeout(() => {
+        host.classList.remove("term-bell-flash");
+        flashTimer = null;
+      }, 220);
     };
 
     const sub = t.onBell(() => {
@@ -246,6 +251,7 @@ export function TerminalView({ tab, active, term: termSettings }: { tab: Tab; ac
 
     return () => {
       sub.dispose();
+      if (flashTimer !== null) window.clearTimeout(flashTimer);
       host.classList.remove("term-bell-flash");
     };
   }, [termSettings.bellStyle, tab.id]);
