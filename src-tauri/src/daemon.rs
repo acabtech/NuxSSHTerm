@@ -880,6 +880,8 @@ mod tests {
         let mut b = SessionBuffer::default();
         b.push("x".repeat(MAX_SESSION_LINE_BYTES * 2));
         assert!(b.lines[0].len() <= MAX_SESSION_LINE_BYTES + 40);
-        assert!(b.lines[0].ends_with("…[line truncated]") || b.lines[0].ends_with("[line truncated]"));
+        assert!(
+            b.lines[0].ends_with("…[line truncated]") || b.lines[0].ends_with("[line truncated]")
+        );
     }
 }
