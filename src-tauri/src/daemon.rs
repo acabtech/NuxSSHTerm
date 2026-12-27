@@ -430,7 +430,10 @@ fn session_open(inner: &Arc<DaemonInner>, path: &str) -> Result<Value, Value> {
     if auth.suppresses_credentials() {
         effective.private_key = String::new();
     } else {
-        askpass_password = password;
+        // Treat an empty saved password as absent (matches `has_credential`
+        // below): with `Some("")` there is nothing for askpass to supply, so
+        // ssh must fall back to BatchMode rather than prompt into a pipe.
+        askpass_password = password.filter(|p| !p.is_empty());
     }
     let has_credential = !effective.private_key.is_empty()
         || askpass_password.as_deref().is_some_and(|p| !p.is_empty());
@@ -461,7 +464,7 @@ fn session_open(inner: &Arc<DaemonInner>, path: &str) -> Result<Value, Value> {
         cmd.env("SSH_AUTH_SOCK", sock);
     }
     let mut askpass_guard: Option<crate::pty::AskPassFile> = None;
-    if let Some(pw) = askpass_password.filter(|p| !p.is_empty()) {
+    if let Some(pw) = askpass_password {
         let token = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
         let (helper, file) = crate::pty::askpass_setup("daemon", &pw, token)
             .map_err(|e| json_error(-32000, &e, Value::Null))?;

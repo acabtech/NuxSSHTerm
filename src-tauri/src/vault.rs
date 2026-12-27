@@ -421,6 +421,11 @@ fn auto_unlock_key() -> Result<([u8; KEY_LEN], String), String> {
     let ui = crate::store::get_ui_settings();
     let key = api_key_from_source(&ui)?;
     let record = registered_key(&key)?;
+    if crate::apikeys::expired(&record) {
+        // Same policy as the request-gating path: an expired (not yet
+        // revoked) key must not unwrap the vault KEK.
+        return Err(format!("API key {} is expired", record.id));
+    }
     if record.id != cfg.key_id {
         return Err("configured auto-unlock key was replaced or revoked".into());
     }
