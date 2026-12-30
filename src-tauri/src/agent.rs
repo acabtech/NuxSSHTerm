@@ -213,9 +213,11 @@ pub fn agent_start(state: State<'_, AgentState>) -> Result<AgentStatus, String> 
 
     let pid = parse_agent_pid(&String::from_utf8_lossy(&out.stdout));
     if pid.is_empty() {
+        kill_orphan_agent(&sock_str, &pid);
         return Err("ssh-agent started but its PID could not be parsed".into());
     }
     if !sock.exists() {
+        kill_orphan_agent(&sock_str, &pid);
         return Err(format!(
             "ssh-agent started but socket was not created: {sock_str}"
         ));
@@ -248,6 +250,22 @@ pub fn agent_stop() -> Result<(), String> {
     let _ = std::fs::remove_file(&sock);
     crate::store::set_agent_record("", "");
     Ok(())
+}
+
+/// Best-effort teardown of an ssh-agent daemon that was started but whose
+/// record was never persisted: `agent_stop` works only from the stored record,
+/// so a post-start validation failure would leak the unmanaged daemon + socket
+/// (issue #129). Same cleanup as `agent_stop`; without a parsed PID only the
+/// socket file can be removed.
+fn kill_orphan_agent(sock: &str, pid: &str) {
+    if !pid.is_empty() {
+        let mut cmd = std::process::Command::new("ssh-agent");
+        cmd.arg("-k");
+        cmd.env("SSH_AUTH_SOCK", sock);
+        cmd.env("SSH_AGENT_PID", pid);
+        let _ = cmd.output(); // best-effort, like agent_stop
+    }
+    let _ = std::fs::remove_file(sock);
 }
 
 /// Add a key via `ssh-add <key>`. When the key needs a passphrase, either pass
@@ -378,8 +396,13 @@ fn askpass_setup(id: &str, passphrase: &str) -> Result<(PathBuf, PathBuf), Strin
         let _ =
             std::fs::set_permissions(&helper, std::os::unix::fs::PermissionsExt::from_mode(0o700));
     }
+    // Unique per call, not just per key: overlapping `agent_add` calls for the
+    // same key (retry/double-submit) each get their own secret file, so one
+    // call's write or guard-drop can never race the other's `ssh-add` read
+    // (issue #130 — same per-call pattern as the sftp askpass setup).
+    let token = rand::random::<u64>();
     let file = dir.join(format!(
-        ".agent-askpass-{}",
+        ".agent-askpass-{}-{token}",
         id.replace("/", "_").replace("\\", "_")
     ));
     crate::pty::write_secret_file(&file, passphrase)?;
