@@ -240,7 +240,12 @@ fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    // A rename failure must not leave the vault bytes lying around in the
+    // .tmp file (issue #131) — clean it up like the write-error arm above.
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        e.to_string()
+    })
 }
 
 /// Persist the current in-memory blob to disk using the retained key + salt.
@@ -809,5 +814,29 @@ mod tests {
         let opened = open_with_key(&right_kek, &sealed.0, &sealed.1).unwrap();
         right_kek.zeroize();
         assert_eq!(opened, vault_key);
+    }
+
+    #[test]
+    fn atomic_write_removes_tmp_on_rename_failure() {
+        // A non-empty directory as the rename target makes rename(2) fail
+        // (EISDIR), exercising the cleanup arm that #131 added next to the
+        // write-error arm.
+        let dir = std::env::temp_dir().join(format!("nx-vault-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("vault-file");
+        std::fs::create_dir_all(target.join("keep")).unwrap();
+
+        assert!(atomic_write(&target, b"blob").is_err());
+
+        let stray: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(stray.is_empty(), "leftover temp file(s): {stray:?}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
