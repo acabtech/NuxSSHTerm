@@ -230,6 +230,7 @@ export default function App() {
     closeOthers,
     closeAllTabs,
     pasteIntoActive,
+    markExited,
   } = tabsApi;
 
   /* ------------------------------ layout ------------------------------ */
@@ -1002,6 +1003,7 @@ export default function App() {
             transfer={ui.transfer}
             onToast={notify}
             onOpenTerminal={handleOpenTerminalFromCommander}
+            onExit={markExited}
           />
         ))}
       </div>

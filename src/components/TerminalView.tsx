@@ -41,7 +41,18 @@ export function termCopySelection(tabId: string): boolean {
   return true;
 }
 
-export function TerminalView({ tab, active, term: termSettings }: { tab: Tab; active: boolean; term: TerminalSettings }) {
+export function TerminalView({
+  tab,
+  active,
+  term: termSettings,
+  onExit,
+}: {
+  tab: Tab;
+  active: boolean;
+  term: TerminalSettings;
+  /** PTY exit: also marks the tab in the shared tabs store (issue #132). */
+  onExit: (tabId: string) => void;
+}) {
   const hostRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
@@ -136,6 +147,7 @@ export function TerminalView({ tab, active, term: termSettings }: { tab: Tab; ac
       const stopExit = await onPtyExit((e) => {
         if (!disposed && e.id === tab.id) {
           setExited(true);
+          onExit(tab.id);
           term.write("\r\n\x1b[33m[session closed]\x1b[0m\r\n");
         }
       });

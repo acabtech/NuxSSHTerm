@@ -31,9 +31,11 @@ interface Props {
   onToast: (msg: string, kind?: "info" | "success" | "error") => void;
   /** Ctrl+T in the commander opens a terminal tab for the same host. */
   onOpenTerminal: (tab: Tab) => void;
+  /** PTY exit for a terminal tab: mark it in the tabs store (issue #132). */
+  onExit: (tabId: string) => void;
 }
 
-export function TabContent({ tab, slot, active, term, transfer, onToast, onOpenTerminal }: Props) {
+export function TabContent({ tab, slot, active, term, transfer, onToast, onOpenTerminal, onExit }: Props) {
   // Hidden parking spot inside `.content-stage`: the container lives here
   // whenever no pane is showing this tab.
   const parkRef = useRef<HTMLDivElement>(null);
@@ -62,7 +64,7 @@ export function TabContent({ tab, slot, active, term, transfer, onToast, onOpenT
     tab.kind === "commander" ? (
       <CommanderView tab={tab} active={active} transfer={transfer} onToast={onToast} onOpenTerminal={onOpenTerminal} />
     ) : (
-      <TerminalView tab={tab} active={active} term={term} />
+      <TerminalView tab={tab} active={active} term={term} onExit={onExit} />
     );
 
   return (

@@ -109,6 +109,11 @@ export function useTabs(notify: (msg: string, kind?: "info" | "success" | "error
     pushTab(tab);
   }, [pushTab]);
 
+  /** Mark a tab's PTY session as ended so strip/status indicators update (issue #132). */
+  const markExited = useCallback((id: string) => {
+    setTabs((prev) => prev.map((t) => (t.id === id ? { ...t, exited: true } : t)));
+  }, []);
+
   const closeTab = useCallback((id: string) => {
     setTabs((prev) => {
       const idx = prev.findIndex((t) => t.id === id);
@@ -182,5 +187,6 @@ export function useTabs(notify: (msg: string, kind?: "info" | "success" | "error
     closeOthers,
     closeAllTabs,
     pasteIntoActive,
+    markExited,
   };
 }
